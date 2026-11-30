@@ -293,7 +293,7 @@
 </style>
 </head>
 <body>
-<div class="imp-build">BUILD 2026-11-27 06:00 UTC · IMPOSE-V1.68</div>
+<div class="imp-build">BUILD 2026-11-30 06:00 UTC · IMPOSE-V1.69</div>
 <div id="pps-impose-root"></div>
 <script type="text/babel">
 // PRIORITY PRINT SERVICE — Auto-Imposition Tool v1
@@ -2806,6 +2806,7 @@ function drawSlug(page, layout, font, info, cells) {
     Math.abs(layout.bleed - BLEED) > EPS ? `bleed ${layout.bleed}in` : null,
     info.artInset ? `PULLED OFF TRIM ${info.artInset}in` : null,
     info.retouch ? String(info.retouch).replace(/[^\x20-\x7E]/g, "?") : null,
+    info.vdp ? String(info.vdp) : null,
     (info.artScale && info.artScale !== 1) ? `ART ${(info.artScale * 100).toFixed(2)}%` : null,
     info.creep ? `CREEP ${info.creep}in total (this sig ${(info.creepAt || 0).toFixed(4)}in)` : null,
     info.qty ? `qty ${info.qty} = ${info.sheets} sheet${info.sheets === 1 ? "" : "s"}` : null,
@@ -4548,6 +4549,23 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
   // Spot healing FIRST (1.64): the healed page is a raster, so greyscale /
   // rasterise below see pixels, and the heal strokes refer to the file as
   // dropped. Retouched pages drop out of the raster list — they already are.
+  // Variable data (1.69): master + variable → one merged source, then the
+  // ordinary pipeline gangs the records in order. Flats and stickers only.
+  let vdpInfo = null;
+  if (spec.vdp && spec.vdp.bytes) {
+    if (!artBytes) throw new Error("Variable data needs the master artwork — drop the master in the artwork zone first.");
+    if (isBookCalc(spec.calc)) throw new Error("Variable data overlay is for flats and stickers — a booklet's pages already come from one reading-order file.");
+    if (Array.isArray(gangFiles) && gangFiles.length >= 2) throw new Error("Variable data and a gang combo cannot run together — remove the gang files or switch variable data off.");
+    await progress("Loading the variable data file", 0.07);
+    const r = await vdpMergeBytes(artBytes, backBytes, spec.vdp.bytes, spec, vdpPreviewCap(spec));
+    artBytes = r.bytes; backBytes = null;
+    spec = { ...spec, multiMode: "gang", sides: r.twoSided ? 2 : 1, vdpSlug: r.slug, heal: spec.heal && spec.heal.F ? null : spec.heal };
+    pre.push(...r.notes);
+    fontsMissing.push(...r.fontsMissing.filter(x => !fontsMissing.includes(x)));
+    // The variable file is part of the source now: its RGB is the source's, not this run's.
+    if (r.rgb.unknown) srcRGB.unknown = true; else { srcRGB.images += r.rgb.images; srcRGB.ops += r.rgb.ops; }
+    vdpInfo = r;
+  }
   const healedPages = new Set();
   let retouched = null;
   if (spec.heal && (spec.heal.F || spec.heal.B)) {
@@ -4608,6 +4626,16 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
     p.fontsMissing = fontsMissing.slice();              // on every part AND the top-level result
     try {
       const empties = await emptySides(p.bytes);
+      if (vdpInfo) {
+        p.vdp = { pieces: vdpInfo.total, shown: vdpInfo.pieces, twoSided: vdpInfo.twoSided };
+        // The merge was capped for the preview, so the core saw a short run:
+        // the sheet total must speak for all the records.
+        if (vdpInfo.capped && p.layout && p.layout.imp) {
+          const perSet = Math.ceil(vdpInfo.total / p.layout.imp);
+          p.preview = { shown: p.preview ? p.preview.shown : Math.ceil(vdpInfo.pieces / p.layout.imp), total: perSet };
+          p.sheetsPerSet = perSet;
+        }
+      }
       p.sheetsImposed = p.preview ? p.preview.total : Math.ceil(empties.total / (duplex ? 2 : 1));   // before any sheet sequence / slipsheets
       if (empties.total > 0 && empties.empty.length === empties.total && srcInk !== null && srcInk <= 0.002) {
         p.warnings.push(`⚠ Every sheet side renders with no ink, and the artwork's first page is blank too — this file may be empty. Check it before it goes to press.`);
@@ -4929,7 +4957,7 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
       if (showSlug) {
         const placed = drawSlug(page, layout, font, {
           duplex: sides === 2, flip: sides === 2 ? (spec.sheetFlip || "short") : null,
-          side: label, orderRef: spec.orderRef, jobName: spec.jobName, artInset: inset || 0, artScale: userScale, retouch: spec.retouchSlug,
+          side: label, orderRef: spec.orderRef, jobName: spec.jobName, artInset: inset || 0, artScale: userScale, retouch: spec.retouchSlug, vdp: spec.vdpSlug,
           qty: spec.qty, sheets, date: dateStr,
         }, cellsForMarks);
         if (!placed && !slugWarned) { slugWarned = true; warnings.push("no clear space inside the printable area for the slug line — omitted"); }
@@ -5061,6 +5089,173 @@ function detectTrim(doc, bleed) {
 }
 
 function sanitizeName(s) { return String(s || "").replace(/[^\w.\-]+/g, "_").replace(/_+/g, "_").slice(0, 60); }
+
+// ── Variable data (1.69) ─────────────────────────────────────────────────
+// Owner, 2026-11-30, after a 663-record mailing printed with the master
+// painted out: "I tried to impose two pieces of art. One to serve as a master
+// and the other as vdp … the white of the vdp file overprinted the master."
+// The variable file was a browser print (HeadlessChrome → pdfcpu): every page
+// opens with two full-page opaque white rectangles, the odd pages carry an
+// address, the even pages a 150 DPI scan. Composited over the master —
+// FreeForm on the Fiery, or anything else — that white is a real object and
+// paints out everything inside the trim.
+//
+// So the tool merges master and variable itself, per record, before the
+// ordinary pipeline: a new source document whose page i is the master's
+// front (and page i's back when the job is two-sided) with variable page i
+// drawn over it in MULTIPLY — white × master = master, black × anything =
+// black — so a white background cannot cover anything, and the pipeline then
+// gangs those pages in order as any multi-page flat (Unique). Optionally the
+// pure-white fills are removed from the variable pages first (`stripWhite`):
+// needed for Normal blend and for a file that still goes to FreeForm,
+// harmless under Multiply. Position is given in the MASTER page's own frame
+// (as stored, like Retouch): anchor + shift + turn + scale; the variable page
+// is drawn 1:1 at scale 100, never fitted, because a VDP position is exact.
+const VDP_ANCHORS = ["center", "tl", "tr", "bl", "br"];
+// "all" | "odd" | "even" | "none" | the page-sequence grammar → 1-based pages (0 = none for that record)
+function vdpPageList(txt, total) {
+  const t = String(txt || "").trim().toLowerCase();
+  if (!t || t === "none") return { items: [], errors: [] };
+  if (!total) return { items: [], errors: ["drop the variable data file first"] };
+  if (t === "all") return { items: Array.from({ length: total }, (_, i) => i + 1), errors: [] };
+  if (t === "odd") return { items: Array.from({ length: Math.ceil(total / 2) }, (_, i) => 2 * i + 1), errors: [] };
+  if (t === "even") return { items: Array.from({ length: Math.floor(total / 2) }, (_, i) => 2 * i + 2), errors: [] };
+  const r = parseSeq(t, total, "page");
+  return { items: r.items, errors: r.errors };
+}
+function vdpRecordCount(front, back, total) {
+  const f = vdpPageList(front, total), b = vdpPageList(back, total);
+  const errors = [...f.errors.map(e => "front: " + e), ...b.errors.map(e => "back: " + e)];
+  if (!errors.length && !f.items.length) errors.push("front: no pages selected");
+  if (!errors.length && b.items.length && b.items.length !== f.items.length) errors.push(`${f.items.length} front pages but ${b.items.length} back pages — every record needs one of each (or no back pages)`);
+  return { pieces: f.items.length, front: f.items, back: b.items, twoSided: b.items.length > 0, errors };
+}
+// Pure-white fills → no-ops, in the page's own content stream (forms left
+// alone). Tracks the nonstroking colour through g / rg / k / sc / scn and the
+// q/Q stack; a page that paints an inline image is skipped untouched — the
+// tokenizer cannot carry its binary safely.
+const WHITE_FILL_OPS = { "f": "n", "F": "n", "f*": "n", "B": "S", "B*": "S", "b": "s", "b*": "s" };
+function stripWhiteFills(doc, pageNos) {
+  const ctx = doc.context, pages = doc.getPages();
+  const nums = pageNos && pageNos.length ? [...new Set(pageNos)] : pages.map((_, i) => i + 1);
+  const isNum = v => /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v);
+  const one = v => Math.abs(+v - 1) < 0.02, zero = v => Math.abs(+v) < 0.02;
+  let removed = 0, touched = 0, skipped = 0;
+  for (const pno of nums) {
+    const page = pages[pno - 1]; if (!page) continue;
+    const src = pageContentText(page); if (!src) continue;
+    const toks = tokenizeContent(src);
+    if (toks.some(t => t.k === "op" && t.v === "BI")) { skipped++; continue; }
+    const out = []; let pend = [], white = false, hits = 0; const stack = [];
+    for (const t of toks) {
+      if (t.k !== "op") { pend.push(t.v); continue; }
+      const op = t.v;
+      if (op === "q") stack.push(white);
+      else if (op === "Q") white = stack.length ? stack.pop() : false;
+      else if (op === "g") white = pend.length >= 1 && one(pend[pend.length - 1]);
+      else if (op === "rg") white = pend.length >= 3 && pend.slice(-3).every(one);
+      else if (op === "k") white = pend.length >= 4 && pend.slice(-4).every(zero);
+      else if (op === "sc" || op === "scn") { const n = pend.filter(isNum); white = !pend.some(v => v.startsWith("/")) && (n.length === 1 ? one(n[0]) : n.length === 3 ? n.every(one) : n.length === 4 ? n.every(zero) : false); }
+      else if (op === "cs") white = false;
+      else if (WHITE_FILL_OPS[op] && white) { out.push(pend.concat(WHITE_FILL_OPS[op]).join(" ")); pend = []; hits++; continue; }
+      out.push(pend.concat(op).join(" ")); pend = [];
+    }
+    if (pend.length) out.push(pend.join(" "));
+    if (!hits) continue;
+    page.node.set(PL.PDFName.of("Contents"), ctx.register(ctx.flateStream(out.join("\n"))));
+    removed += hits; touched++;
+  }
+  return { removed, pages: touched, skipped };
+}
+// How many records a preview run needs: previewSheets × the cells per sheet.
+function vdpPreviewCap(spec) {
+  const n = +spec.previewSheets; if (!(n >= 1)) return null;
+  try { const L = computeLayout(spec.calc, +spec.trimLong, +spec.trimShort, layoutOpts(spec)); return Math.max(1, Math.floor(n)) * (L.imp || 1); }
+  catch (e) { return Math.max(1, Math.floor(n)) * 8; }
+}
+// Master (+ back) + variable file → one merged source, pages in record order
+// (front, [back], front, [back] …). Returns bytes and what was done.
+async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, maxPieces) {
+  const v = spec.vdp || {};
+  const mdoc = await loadPdf(masterBytes, "master");
+  const bdoc = backBytes ? await loadPdf(backBytes, "master back") : null;
+  const vdoc = await loadPdf(vdpBytes, "variable data file");
+  // loadPdf does not add the empty Contents a blank page needs (1.28) — the
+  // callers do, and embedPage throws at save time without it.
+  ensurePageContents(mdoc); if (bdoc) ensurePageContents(bdoc); ensurePageContents(vdoc);
+  const total = vdoc.getPageCount();
+  const rc = vdpRecordCount(v.front, v.back, total);
+  if (rc.errors.length) throw new Error("Variable data: " + rc.errors.join("; ") + ".");
+  const twoSided = rc.twoSided || +spec.sides === 2;
+  const notes = [];
+  const fontsMissing = [];
+  notes.push(...fontNotes(vdoc, "variable data file", spec, fontsMissing));
+  let stripped = null;
+  if (v.stripWhite !== false) {
+    const used = [...new Set([...rc.front, ...rc.back].filter(Boolean))];
+    stripped = stripWhiteFills(vdoc, used);
+  }
+  const out = await PL.PDFDocument.create();
+  const mFront = mdoc.getPage(0);
+  const mBack = twoSided ? (bdoc ? bdoc.getPage(0) : (mdoc.getPageCount() > 1 ? mdoc.getPage(1) : null)) : null;
+  const mF = await embedPageBox(out, mFront, "master front");
+  const mB = mBack ? await embedPageBox(out, mBack, "master back") : null;
+  const fBox = pageBox(mFront), bBox = mBack ? pageBox(mBack) : fBox;
+  const anchor = VDP_ANCHORS.includes(v.anchor) ? v.anchor : "center";
+  const rot = [0, 90, 180, 270].includes(+v.rot) ? +v.rot : 0;             // clockwise turn, operator's words
+  const theta = (360 - rot) % 360;                                          // pdf-lib rotates counter-clockwise
+  const sc = Math.min(4, Math.max(0.1, (+v.scale || 100) / 100));
+  const dx = (+v.dx || 0) * 72, dy = (+v.dy || 0) * 72;
+  const blend = v.blend === "normal" ? PL.BlendMode.Normal : PL.BlendMode.Multiply;
+  const n = Math.min(rc.pieces, maxPieces || rc.pieces);
+  const cache = new Map();
+  const ov = async pno => {
+    if (!cache.has(pno)) { const pg = vdoc.getPage(pno - 1); cache.set(pno, { form: await embedPageBox(out, pg, `variable page ${pno}`), box: pageBox(pg) }); }
+    return cache.get(pno);
+  };
+  const place = (W, H, box) => {
+    const ow = box.w * sc, oh = box.h * sc;
+    const rw = rot % 180 ? oh : ow, rh = rot % 180 ? ow : oh;
+    let cx = W / 2, cy = H / 2;
+    if (anchor === "tl") { cx = rw / 2; cy = H - rh / 2; } else if (anchor === "tr") { cx = W - rw / 2; cy = H - rh / 2; }
+    else if (anchor === "bl") { cx = rw / 2; cy = rh / 2; } else if (anchor === "br") { cx = W - rw / 2; cy = rh / 2; }
+    cx += dx; cy -= dy;
+    const x = theta === 0 ? cx - ow / 2 : theta === 90 ? cx + oh / 2 : theta === 180 ? cx + ow / 2 : cx - oh / 2;
+    const y = theta === 0 ? cy - oh / 2 : theta === 90 ? cy - ow / 2 : theta === 180 ? cy + oh / 2 : cy + ow / 2;
+    return { x, y, ow, oh };
+  };
+  const copyBoxes = (pg, mpage, mbox) => {
+    for (const [name, setter] of [["TrimBox", "setTrimBox"], ["BleedBox", "setBleedBox"]]) {
+      const b = getPageBox(mpage, name); if (!b) continue;
+      try { pg[setter](b.x - mbox.x, b.y - mbox.y, b.w, b.h); } catch (e) {}
+    }
+    try { const a = mpage.getRotation().angle; if (a) pg.setRotation(PL.degrees(a)); } catch (e) {}
+  };
+  for (let i = 0; i < n; i++) {
+    if (i % 4 === 0) await progress(`Merging variable data — record ${i + 1} of ${n}`, 0.08 + 0.1 * i / n);
+    const sides = twoSided ? [[mF, mFront, fBox, rc.front[i]], [mB, mBack, bBox, rc.back.length ? rc.back[i] : 0]] : [[mF, mFront, fBox, rc.front[i]]];
+    for (const [form, mpage, mbox, pno] of sides) {
+      const pg = out.addPage([mbox.w, mbox.h]);
+      if (mpage) copyBoxes(pg, mpage, mbox);
+      if (form) pg.drawPage(form, { x: 0, y: 0, width: mbox.w, height: mbox.h });
+      if (pno) {
+        const o = await ov(pno);
+        const p = place(mbox.w, mbox.h, o.box);
+        pg.drawPage(o.form, { x: p.x, y: p.y, width: p.ow, height: p.oh, rotate: PL.degrees(theta), blendMode: blend });
+      }
+    }
+  }
+  await progress("Saving the merged source", 0.19);
+  const bytes = await out.save({ useObjectStreams: false });
+  const unusedMaster = mdoc.getPageCount() - (twoSided && !bdoc ? 2 : 1);
+  const d = l => l.length <= 6 ? l.join(",") : `${l[0]}…${l[l.length - 1]} (${l.length})`;
+  notes.unshift(`VARIABLE DATA: ${rc.pieces} record${rc.pieces === 1 ? "" : "s"} from "${v.name || "variable file"}" (${total} pages) over the master's page 1${twoSided ? (bdoc ? " and the back file" : mBack ? " and page 2" : " (no master back — back is the variable page alone)") : ""}: front ← variable pages ${d(rc.front)}${rc.back.length ? `, back ← ${d(rc.back)}` : ""}; ${blend === PL.BlendMode.Multiply ? "MULTIPLY blend (white in the variable page vanishes)" : "NORMAL blend (the variable page is opaque)"}; anchored ${anchor}${dx || dy ? ` shifted ${(+v.dx || 0)}″ right ${(+v.dy || 0)}″ down` : ""}${rot ? `, turned ${rot}° clockwise` : ""}${sc !== 1 ? `, scale ${Math.round(sc * 100)}%` : ""}.`
+    + (stripped ? ` White fills removed: ${stripped.removed} on ${stripped.pages} page${stripped.pages === 1 ? "" : "s"}${stripped.skipped ? ` (${stripped.skipped} page${stripped.skipped === 1 ? "" : "s"} with inline images left as they are)` : ""}.` : "")
+    + (unusedMaster > 0 ? ` Master pages ${twoSided && !bdoc ? 3 : 2}–${mdoc.getPageCount()} are not used.` : "")
+    + (n < rc.pieces ? ` Preview: the first ${n} records merged.` : ""));
+  let rgb = { images: 0, ops: 0 }; try { rgb = rgbCensus(vdoc); } catch (e) { rgb = { images: 0, ops: 0, unknown: true }; }
+  return { bytes, pieces: n, total: rc.pieces, capped: n < rc.pieces, twoSided, notes, fontsMissing, stripped, rgb, slug: `VDP ${rc.pieces} records${blend === PL.BlendMode.Multiply ? " multiply" : ""}` };
+}
 
 // ── Approval binding ─────────────────────────────────────────────
 // Orders placed since the proof-parity work carry _pps_proof_hash: the SHA-256
@@ -5255,7 +5450,7 @@ function imposedFilename(spec, layout) {
 }
 
 // Engine surface for headless tests / console debugging
-window.__ppsImpose = { parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote };
+window.__ppsImpose = { parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, stripWhiteFills };
 
 // ═══════════════════════════════════════════════════════════════
 // UI
@@ -6166,8 +6361,10 @@ function ImposeBox(P) {
         {isBook
           ? <Seg value={isPB ? "perfect" : "saddle"} onChange={() => {}} dataAttr="data-multi-mode"
                  options={[{ v: "saddle", l: "Saddle stitch", disabled: !isSaddle }, { v: "perfect", l: "Perfect bound", disabled: !isPB }]} />
+          : P.vdpOn
+          ? <Seg value="gang" onChange={() => {}} dataAttr="data-multi-mode" options={MM.map(o => ({ ...o, disabled: true }))} />
           : <Seg value={P.multiMode} onChange={P.setMultiMode} dataAttr="data-multi-mode" options={MM} />}
-        <div className="imp-hint">{isBook ? (isPB ? "Cover and book block are two press jobs; the Perfect bound section below sets the spine and how the leaves go down." : "Pages paginate into printer-spread signatures; the Saddle stitch section below sets how signatures go onto the sheet.")
+        <div className="imp-hint">{P.vdpOn ? "Variable data is on: one record per piece, ganged in order (Unique). Switch it off in the Variable data section to choose another style." : isBook ? (isPB ? "Cover and book block are two press jobs; the Perfect bound section below sets the spine and how the leaves go down." : "Pages paginate into printer-spread signatures; the Saddle stitch section below sets how signatures go onto the sheet.")
                                         : (MM.find(o => o.v === P.multiMode) || MM[0]).d + (P.art && P.art.pageCount > 1 ? ` This file has ${P.art.pageCount} pages.` : "")}</div>
       </Field>
 
@@ -6408,6 +6605,20 @@ function App() {
   const [artInset, setArtInset] = useState(0);            // pull art off the trim (in), fill makes up the difference
   const [streakEps, setStreakEps] = useState(0.025);       // streak sampler: outermost sliver width stretched into the bleed
   const [gangFiles, setGangFiles] = useState([]);          // manual gang combo: [{bytes,name,pageCount,slots}]
+  // Variable data (1.69): the variable file is a job fact (never in a setup);
+  // anchor / shift / turn / scale / blend / strip-white are setup fields.
+  const [vdpArt, setVdpArt] = useState(null);              // { bytes, name, pageCount, threats }
+  const [vdpOn, setVdpOn] = useState(false);
+  const [vdpFront, setVdpFront] = useState("all");
+  const [vdpBack, setVdpBack] = useState("none");
+  const [vdpAnchor, setVdpAnchor] = useState("center");
+  const [vdpDx, setVdpDx] = useState(0);
+  const [vdpDy, setVdpDy] = useState(0);
+  const [vdpRot, setVdpRot] = useState("0");
+  const [vdpScale, setVdpScale] = useState(100);
+  const [vdpBlend, setVdpBlend] = useState("multiply");
+  const [vdpStripWhite, setVdpStripWhite] = useState(true);
+  const [vdpBusy, setVdpBusy] = useState(false);
   const [cleanBusy, setCleanBusy] = useState(false);       // sanitize-only passthrough in flight
   const [addBleedPages, setAddBleedPages] = useState({});  // per-page mode overrides {1-based page: mode}
   const [multiMode, setMultiMode] = useState("repeat");    // multipage flat files: repeat | gang | stack
@@ -6457,8 +6668,8 @@ function App() {
   // 1.60: the column reads top-down in the order a job is set up — what it is,
   // how the art meets the size, which sheet, how it lies, duplex, the book,
   // bleed, press prep, marks.
-  const SECS = ["job", "artwork", "sheet", "layout", "book", "bleed", "press", "marks"];
-  const [secOpen, setSecOpen] = useState({ job: true, artwork: true, sheet: true, layout: true, duplex: false, book: true, bleed: false, press: false, marks: false });
+  const SECS = ["job", "artwork", "vdp", "sheet", "layout", "book", "bleed", "press", "marks"];
+  const [secOpen, setSecOpen] = useState({ job: true, artwork: true, sheet: true, layout: true, duplex: false, book: true, bleed: false, press: false, marks: false , vdp: false });
   const toggleSec = k => setSecOpen(o => ({ ...o, [k]: !o[k] }));
   const [queueOpen, setQueueOpen] = useState(true);
   const [zoom, setZoom] = useState(null);                  // px per inch; null = fit two sheets
@@ -6513,6 +6724,7 @@ function App() {
     artScale: [artScale, setArtScale], creep: [creep, setCreep], spine: [spine, setSpine], pbPart: [pbPart, setPbPart], pbGutsOrder: [pbGutsOrder, setPbGutsOrder],
     artInset: [artInset, setArtInset], streakEps: [streakEps, setStreakEps], multiMode: [multiMode, setMultiMode],
     greyPagesTxt: [greyPagesTxt, setGreyPagesTxt], splitSpreads: [splitSpreads, setSplitSpreads], artFit: [artFit, setArtFit],
+    vdpAnchor: [vdpAnchor, setVdpAnchor], vdpDx: [vdpDx, setVdpDx], vdpDy: [vdpDy, setVdpDy], vdpRot: [vdpRot, setVdpRot], vdpScale: [vdpScale, setVdpScale], vdpBlend: [vdpBlend, setVdpBlend], vdpStripWhite: [vdpStripWhite, setVdpStripWhite],
     stripOverprint: [stripOverprint, setStripOverprint], fixHairlines: [fixHairlines, setFixHairlines], flattenAnnots: [flattenAnnots, setFlattenAnnots],
     slipOn: [slipOn, setSlipOn], slipWhen: [slipWhen, setSlipWhen], slipSheets: [slipSheets, setSlipSheets], slipDesign: [slipDesign, setSlipDesign],
     slipEvery: [slipEvery, setSlipEvery], slipCount: [slipCount, setSlipCount], slipTail: [slipTail, setSlipTail],
@@ -6676,7 +6888,8 @@ function App() {
     // tri-state, and a stale tri-state can never leak into a flat job.
     forceRotated: isSaddle || isPB ? forceRotated : "auto",
     artRotate: isSaddle || isPB ? null : (artRotate === "auto" ? null : +artRotate),
-    bleed: +bleedIn, multiMode: isBook ? null : multiMode, addBleed, addBleedSmart, streakEps: +streakEps, artInset: +artInset || 0, artScale: +artScale || 100, creep: +creep || 0,
+    bleed: +bleedIn, multiMode: isBook ? null : (vdpOn && vdpArt ? "gang" : multiMode), addBleed, addBleedSmart, streakEps: +streakEps, artInset: +artInset || 0, artScale: +artScale || 100, creep: +creep || 0,
+    vdp: vdpOn && vdpArt && !isBook ? { front: vdpFront, back: vdpBack, anchor: vdpAnchor, dx: +vdpDx || 0, dy: +vdpDy || 0, rot: +vdpRot || 0, scale: +vdpScale || 100, blend: vdpBlend, stripWhite: vdpStripWhite, pages: vdpArt.pageCount, name: vdpArt.name } : null,
     addBleedPages: Object.keys(addBleedPages).length ? addBleedPages : null,
     saddleColGaps: gapCols, saddleRowGaps: gapRows, saddleFillSheet: gapFill,
     colGaps: gapCols, rowGaps: gapRows, fillSheet: gapFill,
@@ -6704,7 +6917,7 @@ function App() {
   }), [calc, trimLong, trimShort, allowMissingFonts, sides, qty, sheetFlip, backRotate, jobName, orderRef, itemRef, marks, foldMarks, slugOn, allowBestFit,
        sheetSel, sheetLong, sheetShort, sheetMargin, sheetPortrait,
        efficient, gutterMode, offsetMode, offsetRight, offsetBottom, pattern, manualPattern, forceRotated, artRotate, bleedIn, multiMode, addBleed, addBleedSmart, streakEps, artInset, artScale, creep, addBleedPages,
-       gapCols, gapRows, gapFill, isSaddle, isBook, gridOn, gridAcross, gridDown, gridSheet, repOn, repN, sigOrder, spine, isPB, pbPart, pbGutsOrder, pbGrids, greyPagesTxt, pageSeqTxt, sheetSeqTxt, splitSpreads, artFit, stripOverprint, fixHairlines, flattenAnnots, rasterPagesTxt, heal, healSummary, slipOn, slipWhen, slipSheets, slipDesign, slipCustom, slipEvery, slipCount, slipTail, blankMode, blankList, blankEvery, blankCount, blankTail, blankPadTo, blankPadWhere]);
+       gapCols, gapRows, gapFill, isSaddle, isBook, gridOn, gridAcross, gridDown, gridSheet, repOn, repN, sigOrder, spine, isPB, pbPart, pbGutsOrder, pbGrids, greyPagesTxt, pageSeqTxt, sheetSeqTxt, splitSpreads, artFit, stripOverprint, fixHairlines, flattenAnnots, rasterPagesTxt, heal, healSummary, slipOn, slipWhen, slipSheets, slipDesign, slipCustom, slipEvery, slipCount, slipTail, blankMode, blankList, blankEvery, blankCount, blankTail, blankPadTo, blankPadWhere, vdpOn, vdpArt, vdpFront, vdpBack, vdpAnchor, vdpDx, vdpDy, vdpRot, vdpScale, vdpBlend, vdpStripWhite]);
   const debSpec = useDebounced(spec, 450);
 
   // Live layout (no artwork needed) — schematic + parity badge
@@ -6794,7 +7007,8 @@ function App() {
       lastStageRef.current = label;
       setProg(p => ({ label, pct: Math.max(p ? p.pct : 0, Math.round(frac * 100)) }));
     };
-    const runSpec = full ? debSpec : { ...debSpec, previewSheets: PREVIEW_SHEETS };
+    const runSpec0 = full ? debSpec : { ...debSpec, previewSheets: PREVIEW_SHEETS };
+    const runSpec = runSpec0.vdp && vdpArt ? { ...runSpec0, vdp: { ...runSpec0.vdp, bytes: vdpArt.bytes } } : runSpec0;
     return imposePdf(art ? art.bytes : null, (debSpec.calc === "perfect-bound" || debSpec.sides === 2) ? (backArt && backArt.bytes) : null, runSpec,
               ganging ? gangFiles.map(g => ({ bytes: g.bytes, name: g.name, slots: g.slots === "" ? null : +g.slots })) : null, onProgress)
       .then(res => {
@@ -6805,7 +7019,9 @@ function App() {
         const retouchFlag = !!(res.retouched || (res.parts && res.parts.some(p => p.retouched)));
         const flatFlag = !!(res.flatProof || (res.parts && res.parts.some(p => p.flatProof)));
         const rgbFlag = !!(res.rgbLeak || (res.parts && res.parts.some(p => p.rgbLeak)));
+        const vdpN = res.vdp ? res.vdp.pieces : (res.parts && res.parts[0] && res.parts[0].vdp ? res.parts[0].vdp.pieces : 0);
         const flagIt = (n, L) => {
+          if (vdpN) n = n.replace(/\.pdf$/i, `_VDP${vdpN}.pdf`);
           if (L && L.overflow) n = n.replace(/\.pdf$/i, "_OVERFLOW.pdf");
           if (flatFlag) n = n.replace(/\.pdf$/i, "_FLATPROOF.pdf");
           if (rgbFlag) n = n.replace(/\.pdf$/i, "_RGB.pdf");
@@ -6898,6 +7114,40 @@ function App() {
     if (added.length) setGangFiles(prev => [...prev, ...added]);
   };
 
+  // Variable data file (1.69): page count, threats, and a sensible default
+  // page rule — two pages per record on a two-sided job, else one.
+  const onVdpFiles = async files => {
+    const f = files && files[0]; if (!f) return;
+    setError("");
+    try {
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      const doc = await PL.PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false, throwOnInvalidObject: false });
+      const pageCount = doc.getPageCount();
+      let threats = []; try { threats = inspectPdfThreats(doc); } catch (e) {}
+      const two = (+sides === 2 || !!backArt) && pageCount % 2 === 0 && pageCount >= 2;
+      setVdpArt({ bytes, name: f.name, pageCount, threats });
+      setVdpOn(true);
+      if (two) { setVdpFront("odd"); setVdpBack("even"); if (+sides !== 2) setSides(2); } else { setVdpFront("all"); setVdpBack("none"); }
+      if (+qty !== 1) setQty(1);                              // one of each record; Quantity now means sets
+      setSecOpen(o => ({ ...o, vdp: true }));
+      setNotice(`Variable data "${f.name}": ${pageCount} page${pageCount === 1 ? "" : "s"} → ${two ? `${pageCount / 2} records, odd pages on the front and even pages on the back` : `${pageCount} records, one page each`}. Layout style is Unique (one record per piece, in order) while variable data is on; Quantity is now sets of all records — set to 1 (one mailing).`);
+    } catch (e) { setError(`Variable data file "${f.name}": ${e.message}`); }
+  };
+  // The variable file alone with its white fills removed — for a FreeForm
+  // master/variable merge on the Fiery, where nothing else can take the
+  // white out. Opaque scans stay opaque; the note says so.
+  const downloadVdpNoWhite = async () => {
+    if (!vdpArt) return;
+    setVdpBusy(true); setError("");
+    try {
+      const doc = await loadPdf(vdpArt.bytes, "variable data file");
+      const r = stripWhiteFills(doc, null);
+      const bytes = await doc.save({ useObjectStreams: false });
+      dlBytes(bytes, "VDP_NOWHITE_" + sanitizeName(vdpArt.name.replace(/\.pdf$/i, "")) + ".pdf");
+      setNotice(`"${vdpArt.name}": ${r.removed} white fill${r.removed === 1 ? "" : "s"} removed on ${r.pages} page${r.pages === 1 ? "" : "s"}${r.skipped ? `; ${r.skipped} page${r.skipped === 1 ? "" : "s"} with inline images left untouched` : ""}. Pages that are one opaque scan (a raster) are still opaque — FreeForm will paint them over the master; use the overlay here for those.`);
+    } catch (e) { setError(`White-fill removal: ${e.message}`); }
+    setVdpBusy(false);
+  };
   const onFiles = async (files, slot) => {
     setError("");
     for (const f of files) {
@@ -7173,9 +7423,10 @@ function App() {
     : (lay.manualGrid ? <span className={"imp-badge " + (lay.imp === Math.round(lay.pricedImp) ? "ok" : "warn")}>MANUAL GRID {lay.across}×{lay.down} — PRICED {lay.pricedImp}-UP</span>
       : lay.efficient ? <span className={"imp-badge " + (lay.imp >= lay.pricedImp ? "ok" : "warn")}>13×27.5 EFFICIENT — PRICED {lay.pricedImp}-UP/13×19</span>
       : <span className={"imp-badge " + (parityOk ? "ok" : "err")}>{parityOk ? "MATCHES PRICED IMP" : `MISMATCH — PRICED ${lay.pricedImp}-UP`}</span>)) : null;
+  const vdpCount = vdpOn && vdpArt && !isBook ? vdpRecordCount(vdpFront, vdpBack, vdpArt.pageCount) : null;
   const sheetSummary = lay ? (lay.booklet
     ? `${lay.sheet.label} · spreads ${lay.across} × ${lay.down}${lay.rotated ? " (rot)" : ""} = ${lay.booklet.spreadsPerSide}/side · gutter ${lay.gutter}″`
-    : `${lay.sheet.label} · grid ${lay.across} × ${lay.down}${lay.rotated ? " (rot)" : ""} = ${lay.imp}-up · gutter ${lay.gutter}″${spec.qty > 0 ? ` · ${Math.ceil(spec.qty / lay.imp)} sheets` : ""}`) : "";
+    : `${lay.sheet.label} · grid ${lay.across} × ${lay.down}${lay.rotated ? " (rot)" : ""} = ${lay.imp}-up · gutter ${lay.gutter}″${vdpCount && !vdpCount.errors.length ? ` · ${Math.ceil(vdpCount.pieces / lay.imp)} sheets per set of ${vdpCount.pieces} records${spec.qty > 1 ? ` × ${spec.qty} sets = ${Math.ceil(vdpCount.pieces / lay.imp) * spec.qty}` : ""}` : spec.qty > 0 ? ` · ${Math.ceil(spec.qty / lay.imp)} sheets` : ""}`) : "";
   const showProduct = isPB || !isSaddle;
   const fitCount = 2;
 
@@ -7243,12 +7494,13 @@ function App() {
 
   // Step numbers and the one-line summary each rail section shows while it is
   // closed (1.68), so the whole setup reads without opening anything.
-  const stepKeys = ["job", "artwork", "sheet", "layout", ...((isSaddle || isPB) ? ["book"] : []), "bleed", "press", "marks"];
+  const stepKeys = ["job", "artwork", ...(!isBook ? ["vdp"] : []), "sheet", "layout", ...((isSaddle || isPB) ? ["book"] : []), "bleed", "press", "marks"];
   const stepOf = Object.fromEntries(stepKeys.map((k, i) => [k, i + 1]));
   const calcLabel = (CALC_TYPES.find(c => c.val === calc) || { label: calc }).label.replace(/\s*\(.*$/, "");
   const SUM = {
     job: `${calcLabel} · ${trimLong}×${trimShort}″ · qty ${qty}${jobName ? ` · ${jobName}` : ""}${orderRef ? ` · #${orderRef}` : ""}`,
     artwork: art ? `${art.name} · ${art.pageCount} p${backArt ? ` + back ${backArt.name}` : ""}${gangFiles.length >= 2 ? ` · gang ×${gangFiles.length}` : ""} · ${artFit}${healSummary ? " · retouched" : ""}` : "no file yet — drop one in the job strip",
+    vdp: vdpOn ? (vdpArt ? `${vdpArt.name} · ${vdpCount && !vdpCount.errors.length ? vdpCount.pieces + " records" : "check the page rules"} · ${vdpBlend} · ${vdpAnchor}${+vdpRot ? ` · ${vdpRot}°` : ""}` : "on — drop the variable data file") : "off",
     sheet: `${sheetSel === "auto" ? "auto (13×19, then 13×27.5)" : sheetSel === "custom" ? `${sheetLong}×${sheetShort}″ custom` : sheetSel}${sheetPortrait ? " · portrait" : ""} · margin ${sheetMargin === "" ? SHEET_MARGIN : sheetMargin}″`,
     layout: `${(gapCols || gapRows) ? "per-gap gutters" : "uniform gutters"}${gapFill ? " · fill full sheet" : ""}${efficient ? " · efficient 13×27.5" : ""}${isPB ? ` · per half (${pbGridPart})` : ""}`,
     book: isPB ? `${pbPart === "both" ? "cover + guts" : pbPart} · spine ${spine}″ · leaves ${pbGutsOrder}` : `signatures ${sigOrder === "repeat" ? "step and repeat" : sigOrder === "gang" ? "ganged" : "cut & stack"}${repOn ? ` ×${repN}` : ""}${+creep ? ` · creep ${creep}″` : ""}`,
@@ -7284,6 +7536,7 @@ function App() {
          `${placed} on ${lay.sheet.label}${priced}`, lay.manualGrid ? "Dictated grid" : lay.efficient ? "Efficient" : lay.fillSheet ? "Fill" : parityOk ? "Placed = priced" : "Mismatch");
   } else if (layoutInfo.error) pill("par", "err", layoutInfo.error, "Layout");
   else if (layoutInfo.pb) pill("par", "unknown", "two press jobs — cover and guts, unpriced", "Perfect bound");
+  if (vdpOn && !isBook) pill("vdp", vdpArt ? (vdpCount.errors.length ? "err" : "ok") : "unknown", vdpArt ? (vdpCount.errors.length ? vdpCount.errors[0] : `${vdpCount.pieces} records · ${vdpArt.name}${vdpCount.twoSided ? " · front + back" : ""}`) : "drop the variable data file", "Variable data", { "data-truth-vdp": vdpArt ? String(vdpCount.pieces) : "0" });
   if (viewLay && viewLay.overflow) pill("over", "err", "block overflows the sheet", "Overflow");
   if (viewRes && viewRes.preview) pill("prev", "warn", `first ${viewRes.preview.shown} of ${viewRes.preview.total} sheets`, "Preview");
   if (viewRes && viewRes.fontsMissing && viewRes.fontsMissing.length) pill("fonts", "err", "font override in force", "Fonts");
@@ -7304,6 +7557,7 @@ function App() {
   if (art && art.threats && art.threats.length) F("fail", "Active content in the file", art.threats.join(" · ") + " — stripped from the output; open only the CLEAN copy.");
   if (backArt && backArt.threats && backArt.threats.length) F("fail", "Active content in the back file", backArt.threats.join(" · "));
   if (lay && !parityOk && !lay.manualGrid && !lay.efficient && !lay.fillSheet) F("fail", "Placed ≠ priced", `${lay.imp} placed against ${lay.pricedImp} priced — sheet count and cost per piece differ; the slug and filename say MISMATCH.`);
+  if (vdpCount && vdpCount.errors.length) vdpCount.errors.forEach(e => F("fail", "Variable data: " + e, "Fix the page rules in the Variable data section — front and back must name one page per record."));
   if (art && appr === "raw") F("warn", "Raw upload, not the approved print file", "Any crop, fit, rotation or scale the customer applied in the proof is not in it; check the manifest. The output carries _RAW.");
   if (art && appr === "unverifiable") F("warn", "Approval hash cannot be checked", "No crypto.subtle — is wp-admin on HTTPS?");
   if (lay && lay.manualGrid) F("warn", "Dictated grid", `${lay.across} × ${lay.down} set by hand${lay.pricedImp ? ` — pricing assumed ${lay.pricedImp}` : ""}; excluded from the parity check.`);
@@ -7375,7 +7629,7 @@ function App() {
           )}
 
           <ImposeBox isSaddle={isSaddle} isPB={isPB} isBook={isBook} calc={calc} lay={lay} panelLay={GA.panelLay} part={GA.part} G={GA.G} setG={GA.setG} C={GAC}
-                     art={art} spec={spec} parityBadge={parityBadge} layoutError={layoutInfo.error}
+                     art={art} spec={spec} parityBadge={parityBadge} layoutError={layoutInfo.error} vdpOn={!!(vdpOn && vdpArt && !isBook)}
                      pricedImp={GA.panelLay && GA.panelLay.pricedImp ? Math.round(GA.panelLay.pricedImp) : 0}
                      trimLong={trimLong} trimShort={trimShort}
                      multiMode={multiMode} setMultiMode={setMultiMode} artRotate={artRotate} setArtRotate={setArtRotate}
@@ -7493,6 +7747,63 @@ function App() {
 
             </div>)}
           </Acc>
+
+          {!isBook && (
+            <Acc id="vdp" step={stepOf.vdp} summary={SUM.vdp} title="Variable data" open={secOpen.vdp} onToggle={() => toggleSec("vdp")}
+                 badge={vdpOn && vdpArt ? <span className={"imp-badge " + (vdpCount && vdpCount.errors.length ? "err" : "ok")} style={{ marginLeft: 8 }}>{vdpCount && !vdpCount.errors.length ? `${vdpCount.pieces} RECORDS` : "CHECK PAGES"}</span> : vdpOn ? <span className="imp-badge warn" style={{ marginLeft: 8 }}>NO FILE</span> : null}>
+              <Check checked={vdpOn} onChange={setVdpOn} dataAttr="data-vdp-on" label="Overlay a variable data file on the master"
+                     hint="each record is one piece: the master page is drawn, then the variable page over it. In Multiply, white in the variable page vanishes — a browser or Word export with a white background prints clean, and nothing is painted out." />
+              {vdpOn && (<>
+                <DropZone label="Drop VARIABLE DATA PDF" sub="one page per record, or two (front, back) — the master is the artwork above" accept=".pdf"
+                          onFiles={onVdpFiles} fileName={vdpArt && `${vdpArt.name} (${vdpArt.pageCount}p)`} />
+                {vdpArt && vdpArt.threats && vdpArt.threats.length > 0 && <div style={{ color: "var(--magenta)", fontSize: 12, marginTop: 6 }}>⚠ Variable file active content: {vdpArt.threats.join(" · ")} — stripped from the output.</div>}
+                <div className="imp-row" style={{ marginTop: 10 }}>
+                  <Field label="Variable pages onto the FRONT" style={{ flex: 1, minWidth: 140 }}>
+                    <input type="text" value={vdpFront} data-vdp-front onChange={e => setVdpFront(e.target.value)} placeholder="all · odd · even · 1-50" />
+                  </Field>
+                  <Field label="Variable pages onto the BACK" style={{ flex: 1, minWidth: 140 }}>
+                    <input type="text" value={vdpBack} data-vdp-back onChange={e => setVdpBack(e.target.value)} placeholder="none · even · odd" />
+                  </Field>
+                </div>
+                {vdpArt && (vdpCount.errors.length
+                  ? <div style={{ fontSize: 11.5, color: "var(--bp-red)", marginTop: -6, marginBottom: 10 }} data-vdp-note="err">✕ {vdpCount.errors.join("; ")}</div>
+                  : <div style={{ fontSize: 11.5, color: "var(--green)", marginTop: -6, marginBottom: 10 }} data-vdp-note="ok">→ {vdpCount.pieces} record{vdpCount.pieces === 1 ? "" : "s"}{vdpCount.twoSided ? ", front and back" : ", front only"}{lay ? ` · ${Math.ceil(vdpCount.pieces / lay.imp)} sheet${Math.ceil(vdpCount.pieces / lay.imp) === 1 ? "" : "s"} per set at ${lay.imp}-up` : ""} · Layout style locked to Unique</div>)}
+                <Field label="Anchor the variable page on the master">
+                  <Seg value={vdpAnchor} onChange={setVdpAnchor} dataAttr="data-vdp-anchor"
+                       options={[{ v: "center", l: "Centre" }, { v: "tl", l: "Top-left" }, { v: "tr", l: "Top-right" }, { v: "bl", l: "Bottom-left" }, { v: "br", l: "Bottom-right" }]} />
+                </Field>
+                <div className="imp-row">
+                  <Field label="Shift right (in)" style={{ flex: "0 0 92px" }}>
+                    <input type="number" step="0.0625" value={vdpDx} data-vdp-dx onChange={e => setVdpDx(e.target.value)} />
+                  </Field>
+                  <Field label="Shift down (in)" style={{ flex: "0 0 92px" }}>
+                    <input type="number" step="0.0625" value={vdpDy} data-vdp-dy onChange={e => setVdpDy(e.target.value)} />
+                  </Field>
+                  <Field label="Turn" style={{ flex: "0 0 auto" }}>
+                    <Seg value={String(vdpRot)} onChange={setVdpRot} dataAttr="data-vdp-rot" options={[{ v: "0", l: "0°" }, { v: "90", l: "90° cw" }, { v: "180", l: "180°" }, { v: "270", l: "270° cw" }]} />
+                  </Field>
+                  <Field label="Scale (%)" style={{ flex: "0 0 84px" }}>
+                    <input type="number" min="10" max="400" step="1" value={vdpScale} data-vdp-scale onChange={e => setVdpScale(e.target.value)} />
+                  </Field>
+                </div>
+                <div className="imp-hint" style={{ marginTop: -6, marginBottom: 10 }}>
+                  The variable page is drawn at 100 % by default — a VDP position is exact, so it is never fitted. Anchor, shift and turn are in the master page's own frame (as the file stores it, like Retouch). A variable page larger than the master is cut at the master's edge; what lands outside the trim is cut with the bleed.
+                </div>
+                <Field label="Blend">
+                  <Seg value={vdpBlend} onChange={setVdpBlend} dataAttr="data-vdp-blend" options={[{ v: "multiply", l: "Multiply — white vanishes" }, { v: "normal", l: "Normal — opaque" }]} />
+                  <div className="imp-hint">{vdpBlend === "multiply" ? "White × master = master, black × anything = black. Colour in the variable page multiplies with what is under it — on a white panel that is the colour itself." : "The variable page covers the master wherever it paints, white included — only sensible with white fills removed, over a panel the master leaves blank."}</div>
+                </Field>
+                <Check checked={vdpStripWhite} onChange={setVdpStripWhite} dataAttr="data-vdp-strip" label="Remove white fills from the variable pages"
+                       hint="deletes the page-background rectangle a browser or Word print puts under its text, and any other pure-white fill, before the overlay. Required for Normal blend and for FreeForm; harmless under Multiply." />
+                {vdpArt && (
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 6 }}>
+                    <button type="button" className="imp-btn sec" data-vdp-nowhite disabled={vdpBusy} onClick={downloadVdpNoWhite}>{vdpBusy ? "Working…" : "⬇ Variable file with white fills removed (for Fiery FreeForm)"}</button>
+                    <span className="imp-hint" style={{ margin: 0, flex: 1, minWidth: 160 }}>the variable file alone, for a FreeForm master/variable merge on the press. Opaque scans stay opaque.</span>
+                  </div>
+                )}
+              </>)}
+            </Acc>
+          )}
 
           <Acc id="sheet" step={stepOf.sheet} summary={SUM.sheet} title="Press sheet" open={secOpen.sheet} onToggle={() => toggleSec("sheet")}
                badge={sheetSel !== "auto" ? <span className="imp-badge warn" style={{ marginLeft: 8 }}>{sheetSel === "custom" ? "CUSTOM" : sheetSel.toUpperCase()}</span> : null}>

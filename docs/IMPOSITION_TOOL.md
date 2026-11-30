@@ -743,6 +743,68 @@ download the imposed PDF. Useful for testing and one-off jobs.
     prints 13×19″", viewport taller than wide. Harness: `cases_port.json`,
     `ui_port.mjs`.
 
+  ### Variable data — master + variable per record, white never paints the master out (1.69)
+
+  Owner, 2026-11-30, with a photo of the press sheet: "I tried to impose two pieces of
+  art. One to serve as a master and the other as vdp. … the white of the vdp file
+  overprinted the master." The master's border survived only in the bleed ring; inside
+  the trim was paper white with an address on it. The variable file was a browser
+  print — 1,326 A4 pages, HeadlessChrome → pdfcpu, 663 records × 2 pages: every page
+  opens with **two full-page opaque white rectangles** (`1 1 1 rg 0 0 794 1123 re f`,
+  Chrome's page background), the odd pages carry the address, the even pages a 150 DPI
+  scan of a child's letter. Composited over the master — FreeForm on the Fiery, or
+  anything else — that white is a real object and paints out everything under it.
+  Nothing in the tool could help: the gang combo places files in separate cells and
+  nothing strips fills.
+
+  **The tool merges them itself.** `vdpMergeBytes(master, back, variable, spec, cap)`
+  builds a new source document whose page *i* is the master's page 1 (and, two-sided,
+  page 2 or the back file) with variable page *i* drawn over it in **Multiply** —
+  white × master = master, black × anything = black — so a white background cannot
+  cover anything. The ordinary pipeline then gangs those pages in order (Unique):
+  bleed, duplex, marks, slug, OC, preflight, the ink guard, all as for any multi-page
+  flat. Pre-pass position: after the master's preflight, before Retouch, in
+  `imposePdfStages`; `spec.multiMode` is forced to `gang`, `sides` follows the back
+  rule, the back file is consumed by the merge. Flats and stickers only (books refuse;
+  a gang combo refuses).
+
+  - `spec.vdp = { front, back, anchor, dx, dy, rot, scale, blend, stripWhite, pages,
+    name }` + `bytes` (added by `runImpose`, never in a setup). `front` / `back` take
+    `all · odd · even · none` or the page-sequence grammar (`vdpPageList()`);
+    `vdpRecordCount()` is the shared readout and the guard — one front page per
+    record, and the back list either empty or the same length, else a plain refusal
+    naming both counts. Dropping a file (`onVdpFiles`) sets `odd` / `even` on a
+    two-sided job with an even page count, else `all` / `none`, and switches Duplex on.
+  - **Position** is in the master page's own frame (as stored, like Retouch): anchor
+    (centre, four corners), shift right/down in inches, turn 0/90/180/270 clockwise
+    about the variable page's centre, scale % (default 100 — a VDP position is exact,
+    so the page is never fitted). A page larger than the master is cut at the master's
+    edge; what lands outside the trim goes with the bleed.
+  - **Remove white fills** (`stripWhiteFills(doc, pages)`, default on): the page's own
+    content stream is re-emitted with every fill painted in pure white (`g 1`, `rg 1 1 1`,
+    `k 0 0 0 0`, `sc`/`scn` by operand count, through the q/Q stack) turned into a
+    no-op (`f`→`n`, `B`→`S`, `b`→`s`); forms are left alone; a page with an inline
+    image is skipped and counted. Needed for **Normal** blend and for a file that still
+    goes to FreeForm; harmless under Multiply. The Variable data section also offers
+    **⬇ Variable file with white fills removed (for Fiery FreeForm)** — the variable file
+    alone, `VDP_NOWHITE_<name>.pdf`; an opaque scan stays opaque and the note says so.
+  - The merge honours the preview cap: `vdpPreviewCap(spec)` = `previewSheets × imp`
+    records, and the wrapper rewrites `p.preview.total` from the full record count so
+    "first 2 of 332 sheets" is true. `res.vdp = { pieces, shown, twoSided }`; filename
+    `_VDP<n>`; slug `VDP n records multiply`; the variable file's RGB is added to the
+    source census (its scans must not read as "RGB added by this run").
+  - Measured on the owner's master with a Chrome-style fixture (two white page fills
+    per page, 4 records front + back): master alone 45.1 % of side 1 inked; Multiply
+    overlay 45.4 % (master intact, addresses added); **Normal without stripping 4.6 % —
+    the owner's print, reproduced**; Normal with stripping 45.4 %. The back carries the
+    scan over the master's back. Harness: `ui_vdp.mjs` (15 checks: four engine
+    variants, the strip counter (16 fills on 8 pages), the refusals, the preview total,
+    the drop defaults, the locked layout style, the truth pill, the live page-rule
+    error, the filename flag).
+
+  **Rule: two files that print on the same piece are merged here, in Multiply, before
+  anything else sees them — never sent to the press as two jobs to composite.**
+
   ### The Imposition box — Fiery Impose's panel, always on the box (1.68)
 
   Owner, 2026-11-27, after dropping a 4-page 320 × 233 mm file (12.6 × 9.18″) that
