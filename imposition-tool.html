@@ -2412,6 +2412,10 @@ async function detectBleedInk(pdfjsDoc, pnoZero, art) {
     present[k] = edges[k] >= RING_MIN_INK;
   }
   const blank = measured.filter(k => !present[k]);
+  // pdf.js keeps a rendered page's decoded images until told otherwise; a
+  // probe per page of a long file must hand them back (1.70).
+  try { page.cleanup(); } catch (e) {}
+  canvas.width = canvas.height = 0;
   return { edges, present, blank, empty: measured.length > 0 && blank.length === measured.length };
 }
 
@@ -4479,6 +4483,8 @@ async function emptySides(bytes) {
         if ((d[k] * 0.299 + d[k + 1] * 0.587 + d[k + 2] * 0.114) < INK_LUM) ink++;
       }
       if (n && ink / n < 0.0005) empty.push(i);
+      try { page.cleanup(); } catch (e) {}      // 664 sides: hand each one's decoded images back
+      c.width = c.height = 0;
     }
     return { total: pdf.numPages, empty };
   } finally { try { pdf.destroy(); } catch (e) {} }
@@ -4892,7 +4898,13 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
   const artCache = new Map(), embedCache = new Map();
   const keyOf = ref => ref.gi != null ? `G${ref.gi}#${ref.pno}` : (ref.doc === srcFront ? "F" : "B") + ref.pno;
   let scaledPages = 0;
-  async function prepared(ref) {
+  // Merged variable-data source (1.70): every front is the master's front
+  // under a different address and every back its back, so the first page of
+  // each side speaks for the bleed ring of all of them. Probing each of 1,989
+  // records rendered the same 5 MB master 3,978 times — two minutes on the
+  // owner's job, and the tab's memory on a larger one.
+  const ringMemo = new Map();
+  async function prepared(ref, sideIdx) {
     const key = keyOf(ref);
     if (!artCache.has(key)) {
       const art = resolveSideArt(ref.doc.getPage(ref.pno), layout.pieceLong, layout.pieceShort, cellLandscape, layout.bleed, artFitOf(spec));
@@ -4905,7 +4917,9 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
         art.ringChecked = true;
         const w0 = ref.gi != null ? "G" + ref.gi : ref.doc === backDoc ? "B" : "F";
         try {
-          const ring = await detectBleedInk(await inkDocFor(w0), ref.pno, art);
+          const rk = spec.vdpSlug && !abm ? w0 + ":" + (sideIdx || 0) : null;
+          const ring = rk && ringMemo.has(rk) ? ringMemo.get(rk) : await detectBleedInk(await inkDocFor(w0), ref.pno, art);
+          if (rk && !ringMemo.has(rk)) ringMemo.set(rk, ring);
           if (ring && ring.empty) {
             art.bleedEmpty = true;
             // The ring is GEOMETRIC — it reports the allowance as coverage, so
@@ -4986,7 +5000,7 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
         if (!piece) continue;                       // leftover cell stays deterministically empty
         const ref = sideIdx === 0 ? piece.front : piece.back;
         if (!ref) continue;                         // blank back (odd interleave)
-        const { art, embedded } = await prepared(ref);
+        const { art, embedded } = await prepared(ref, sideIdx);
         const frontCell = reading[slot];
         const cell = sideIdx === 0 ? frontCell : mirrorOf.get(frontCell);
         // Back tumble: 180° whenever the press flip axis is perpendicular to
