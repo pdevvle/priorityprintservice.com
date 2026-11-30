@@ -791,7 +791,16 @@ download the imposed PDF. Useful for testing and one-off jobs.
   stream registers a new one), and pdf.js was handed a full copy of the file at every
   open — `pdfjsOpen(bytes)` now serves an array of 24 MB or more by **range**
   (`PDFDataRangeTransport`, a copy of only the pieces asked for; small files keep the
-  plain path). The merge also drops `spec.vdp.bytes` once merged.
+  plain path). The merge also drops `spec.vdp.bytes` once merged. A third cost was
+  the bleed-ring probe: the flats core rendered every source page that has a bleed
+  allowance (`detectBleedInk`, one pdf.js render each, pages never released) — on a
+  merged variable source that is the same 5 MB master rendered once per record. For a
+  merged source with no bleed synthesis the first page of each side now speaks for all
+  (`ringMemo`, keyed source + side), and every probe and every ink-guard side calls
+  `page.cleanup()`. Measured in Chromium on the owner's files: 663 records → 332
+  sheets, 150 MB, **160 s** end to end (390 s before the probe fix), peak 0.9 GB; the
+  same file three times over (1,989 records, 417 MB in) → 995 sheets, **439 MB out**,
+  468 s, peak 2.3 GB — where 1.69 killed the tab at sheet 1.
 
   **What the audit found, beyond the upload.**
 
