@@ -7431,6 +7431,7 @@ function App() {
         if (aNote) setNotice(aNote);
         setDetTrim(det ? { w: det.w, h: det.h } : null);
         let toBook = false;                                   // set when the drop switches the product to a booklet
+        let trimNote = "";                                    // where the finished size came from — kept in front of any later notice (1.70)
         setAddBleedPages({}); // per-page overrides belong to the previous file
         if (!jobName) setJobName(f.name.replace(/\.pdf$/i, ""));
         if (det) {
@@ -7466,7 +7467,8 @@ function App() {
               if (isBound) { setTrimLong(det.w); setTrimShort(det.h); }   // bound: width × height
               else { setTrimLong(detL); setTrimShort(detS); }
               const bookHint = !isBound && bookSize && pageCount >= 4 ? ` ${pageCount} pages at a booklet size — choose Saddle Stitch under Product layout type if this is a ${pageCount}-page booklet.` : "";
-              setNotice(`Trim auto-detected: ${det.w}×${det.h}″ (${det.method}).` + (pageCount > (sides === 2 ? 2 : 1) && !isBook ? ` File has ${pageCount} pages — set "Multi-page file" to gang or cut & stack if they're different pieces.` : "") + bookHint);
+              trimNote = `Trim auto-detected: ${det.w}×${det.h}″ (${det.method}).${det.marks ? " The page is placed at 100 % and cut to that size: the file's own marks fall outside the bleed and do not print." : ""} `;
+              setNotice(trimNote + (pageCount > (sides === 2 ? 2 : 1) && !isBook ? ` File has ${pageCount} pages — set "Multi-page file" to gang or cut & stack if they're different pieces.` : "") + bookHint);
             }
           }
         }
@@ -7474,7 +7476,7 @@ function App() {
         // page 2 could also be notes/a proof sheet the operator must exclude.
         if (pageCount >= 2 && sides === 1 && !isBook && !toBook) {
           setSides(2);
-          setNotice(aNote + `"${f.name}" has ${pageCount} pages — switched to 2-sided (page 1 = front, page 2 = back). Set Sides back to 1 if page 2 isn't the back.`);
+          setNotice(aNote + trimNote + `"${f.name}" has ${pageCount} pages — switched to 2-sided (page 1 = front, page 2 = back). Set Sides back to 1 if page 2 isn't the back.`);
         }
       }
     }
@@ -8905,7 +8907,9 @@ function App() {
                   )}
                   <div>Gutter: <b>{lay.gutter}″</b>{lay.gutter === 0 ? " (butt-cut)" : ""}</div>
                   {lay.booklet && <div style={{ fontSize: 12, color: "var(--bp-dim)" }}>Spread {lay.booklet.spreadW}×{lay.booklet.spreadH}″ · spine gets no bleed · signatures fold + nest, outermost = cover</div>}
-                  {spec.qty > 0 && !lay.booklet && <div>Sheets: <b>{Math.ceil(spec.qty / lay.imp)}</b> ({spec.qty} ÷ {lay.imp})</div>}
+                  {vdpCount && !vdpCount.errors.length && !lay.booklet
+                    ? <div>Sheets: <b>{Math.ceil(vdpCount.pieces / lay.imp) * Math.max(1, spec.qty || 1)}</b> ({vdpCount.pieces} records ÷ {lay.imp}{spec.qty > 1 ? ` × ${spec.qty} sets` : ""})</div>
+                    : spec.qty > 0 && !lay.booklet && <div>Sheets: <b>{Math.ceil(spec.qty / lay.imp)}</b> ({spec.qty} ÷ {lay.imp})</div>}
                   {spec.qty > 0 && lay.booklet && (lay.stepRepeat
                     ? <div>Step and repeat: every cell is one signature — <b>{Math.ceil(spec.qty / lay.booklet.spreadsPerSide)}</b> sheets per signature, one form per signature</div>
                     : <div>Ganged: <b>{lay.booklet.spreadsPerSide}</b> consecutive signature{lay.booklet.spreadsPerSide === 1 ? "" : "s"} per sheet — <b>{spec.qty}</b> sheets per form, forms = signatures ÷ {lay.booklet.spreadsPerSide} (rounded up). Exact counts appear in the report once artwork is loaded.</div>)}
