@@ -440,6 +440,45 @@ function pps_qbo_log( $event, array $data = array() ) {
  * ───────────────────────────────────────────────────────────── */
 
 /**
+ * The Qty and UnitPrice QuickBooks will accept for a line of this amount.
+ *
+ * QBO rejects an invoice whose Amount does not equal UnitPrice * Qty, and
+ * UnitPrice is money — whole cents. So a line can only carry its real quantity
+ * when the amount divides into it exactly. $250.00 over 250 is $1.00 and fine;
+ * $67.00 over 1000 is 6.7 cents, which rounds to 7, and QuickBooks then
+ * computes $70.00 against an Amount of $67.00 and answers:
+ *
+ *   400  Amount calculation incorrect in the request.
+ *        Amount is not equal to UnitPrice * Qty. Supplied value:67
+ *
+ * The customer is told "We could not start the payment for this order" and the
+ * order sits unpayable. That is exactly what happened to order 87941 on 4 Nov
+ * 2026 ($444.77) and order 88089 on 30 Nov ($67.00 for 1000) — and 87941 was
+ * reported as a slow payer for three weeks before anyone read the QBO log.
+ *
+ * When the division is not exact the line falls back to a quantity of one at
+ * the full amount. Nothing that matters is lost: these are custom print jobs
+ * invoiced per job rather than per sheet, the description already carries the
+ * run length, and an invoice that exists beats a tidier one that does not.
+ *
+ * Compared in integer cents, not floats — floating point is the reason this
+ * class of bug exists at all.
+ *
+ * @return array{qty:int,unit:float}
+ */
+function pps_qbo_line_qty_unit( $amount, $qty ) {
+    $amount = round( (float) $amount, 2 );
+    $qty    = (int) $qty;
+    $cents  = (int) round( $amount * 100 );
+    if ( $qty > 1 && $cents > 0 && 0 === $cents % $qty ) {
+        // Cast: PHP's / yields an int when the division is exact, and this
+        // function's contract is money, always a float.
+        return array( 'qty' => $qty, 'unit' => (float) ( ( $cents / $qty ) / 100 ) );
+    }
+    return array( 'qty' => 1, 'unit' => $amount );
+}
+
+/**
  * Raise the invoice for a WooCommerce order and return its hosted payment link.
  *
  * Idempotent: an order that already carries an invoice id returns that
@@ -470,7 +509,6 @@ function pps_qbo_invoice_order( $order ) {
     foreach ( $order->get_items() as $item ) {
         $amount = round( (float) $item->get_total(), 2 );
         if ( $amount <= 0 ) continue;
-        $qty  = max( 1, (int) $item->get_quantity() );
         $desc = $item->get_name();
         // A multi-product pay link puts each job's own description on its line
         // as 'Item' meta. Without this every row of the invoice would read
@@ -492,14 +530,18 @@ function pps_qbo_invoice_order( $order ) {
         $specs = $item->get_meta( 'Specs' );
         if ( $specs ) $desc .= "\n" . $specs;
 
+        // Qty and UnitPrice must multiply back to Amount exactly, or QuickBooks
+        // refuses the whole invoice and the customer cannot pay at all.
+        $qu = pps_qbo_line_qty_unit( $amount, $item->get_quantity() );
+
         $lines[] = array(
             'DetailType'          => 'SalesItemLineDetail',
             'Amount'              => $amount,
             'Description'         => mb_substr( $desc, 0, 4000 ),
             'SalesItemLineDetail' => array(
                 'ItemRef'   => array( 'value' => pps_qbo_item_ref() ),
-                'Qty'       => $qty,
-                'UnitPrice' => round( $amount / $qty, 2 ),
+                'Qty'       => $qu['qty'],
+                'UnitPrice' => $qu['unit'],
             ),
         );
     }

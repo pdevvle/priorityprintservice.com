@@ -141,5 +141,71 @@ ok('empty string is empty', pps_qbo_pick_link(array('InvoiceLink' => '')), '');
 ok('non-string ignored',  pps_qbo_pick_link(array('InvoiceLink' => true)), '');
 ok('no fields is empty',  pps_qbo_pick_link(array()), '');
 
+// --- Qty x UnitPrice must equal Amount, or QuickBooks refuses the invoice
+// The bug this pins: UnitPrice was round($amount / $qty, 2), so any amount that
+// does not divide into the quantity as whole cents made QuickBooks compute a
+// different total and answer 400. The customer saw "We could not start the
+// payment for this order" and the order sat unpayable. Orders 87941 ($444.77,
+// 4 Nov) and 88089 ($67.00 for 1000, 30 Nov) both died this way.
+
+// THE INVARIANT, stated once: whatever comes back must multiply to the amount.
+function qu_ok($amount, $qty) {
+    $r = pps_qbo_line_qty_unit($amount, $qty);
+    return round($r['unit'] * $r['qty'], 2) === round((float) $amount, 2);
+}
+
+// The two real failures.
+ok('88089: 67.00 over 1000',   qu_ok(67.00, 1000), true);
+ok('  falls back to qty 1',    pps_qbo_line_qty_unit(67.00, 1000), array('qty' => 1, 'unit' => 67.00));
+ok('87941: 444.77 over 3',     qu_ok(444.77, 3), true);
+ok('  also falls back',        pps_qbo_line_qty_unit(444.77, 3)['qty'], 1);
+
+// An exact division keeps its quantity — the invoice stays informative where
+// that costs nothing.
+ok('250.00 over 250 is 1.00',  pps_qbo_line_qty_unit(250.00, 250), array('qty' => 250, 'unit' => 1.00));
+ok('70.00 over 1000 is 0.07',  pps_qbo_line_qty_unit(70.00, 1000), array('qty' => 1000, 'unit' => 0.07));
+ok('180.00 over 500',          pps_qbo_line_qty_unit(180.00, 500), array('qty' => 500, 'unit' => 0.36));
+ok('  and multiplies back',    qu_ok(180.00, 500), true);
+
+// Quantity of one, or none, is already the fallback shape.
+ok('qty 1 untouched',          pps_qbo_line_qty_unit(99.99, 1), array('qty' => 1, 'unit' => 99.99));
+ok('qty 0 becomes 1',          pps_qbo_line_qty_unit(99.99, 0), array('qty' => 1, 'unit' => 99.99));
+ok('negative qty becomes 1',   pps_qbo_line_qty_unit(99.99, -5), array('qty' => 1, 'unit' => 99.99));
+
+// A quantity larger than the amount in cents can never divide exactly.
+ok('1.00 over 1000',           pps_qbo_line_qty_unit(1.00, 1000)['qty'], 1);
+
+// The invariant across a wide sweep, including the thirds and sevenths that
+// float arithmetic gets wrong.
+$bad = array();
+// 0.29 and 1.15 are here deliberately: in binary floating point 0.29 * 100 is
+// 28.999... and 1.15 * 100 is 114.999..., so TRUNCATING to cents gives 28 and
+// 114. Both of those then divide evenly by 2, so a truncating implementation
+// takes the "exact" branch and emits a unit price that multiplies back to
+// 0.28 and 1.14 — the very mismatch this whole function exists to prevent.
+// The first version of this sweep used only round numbers and let that
+// mutation through.
+foreach (array(0.01, 0.29, 1.00, 1.15, 2.29, 4.58, 67.00, 99.99, 100.00, 148.26, 250.00, 444.77, 695.02, 1586.08, 9999.99) as $a) {
+    foreach (array(1, 2, 3, 4, 6, 7, 9, 11, 50, 100, 250, 500, 1000, 2500) as $q) {
+        if (!qu_ok($a, $q)) $bad[] = "$a/$q";
+    }
+}
+ok('every combination multiplies back', $bad, array());
+
+// The two that pin round() specifically, named so the reason survives.
+ok('0.29 over 2 is exact',     qu_ok(0.29, 2), true);
+ok('1.15 over 2 is exact',     qu_ok(1.15, 2), true);
+ok('0.29 over 2 falls back',   pps_qbo_line_qty_unit(0.29, 2), array('qty' => 1, 'unit' => 0.29));
+
+// And the unit price is always whole cents, because UnitPrice is money.
+$notcents = array();
+foreach (array(67.00, 250.00, 180.00, 444.77, 1586.08) as $a) {
+    foreach (array(1, 3, 250, 500, 1000) as $q) {
+        $r = pps_qbo_line_qty_unit($a, $q);
+        if (round($r['unit'] * 100) != $r['unit'] * 100) $notcents[] = "$a/$q";
+    }
+}
+ok('unit price is whole cents', $notcents, array());
+
 printf("\n%d passed, %d failed\n", $pass, $fail);
 exit($fail === 0 ? 0 : 1);
