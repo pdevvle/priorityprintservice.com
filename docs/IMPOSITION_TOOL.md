@@ -804,6 +804,16 @@ download the imposed PDF. Useful for testing and one-off jobs.
 
   **Rule: two files that print on the same piece are merged here, in Multiply, before
   anything else sees them — never sent to the press as two jobs to composite.**
+  **The 663-record run found a second fault, in pdf-lib.** `embedPage()` makes a fresh
+  object copier per call, so every one of the 1,326 merged pages pulled its own copy of
+  the 5 MB master form into the output: 4 GB and "Array buffer allocation failed" at
+  sheet 1 of 332. `embedPageBox()` now embeds a source flagged `__ppsShared` (the merged
+  variable-data document — set in the core when `spec.vdpSlug` is present) through ONE
+  `PDFObjectCopier` per source → output, mirroring `PDFDocument.embedPages` one page at
+  a time (`PL.PDFPageEmbedder.for` + `PL.PDFEmbeddedPage.of`, pushed onto
+  `out.embeddedPages`). Every other source still goes through `out.embedPage`, byte for
+  byte as before. The 4-record fixture's output fell from 21.6 MB to 5.3 MB.
+
 
   ### The Imposition box — Fiery Impose's panel, always on the box (1.68)
 

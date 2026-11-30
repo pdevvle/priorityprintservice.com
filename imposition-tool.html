@@ -1208,7 +1208,27 @@ function pageBox(page) {
 }
 function bboxOf(b) { return { left: b.x, bottom: b.y, right: b.x + b.w, top: b.y + b.h }; }
 async function embedPageBox(out, page, label) {
-  try { return await out.embedPage(page, bboxOf(pageBox(page))); }
+  try {
+    // A source flagged __ppsShared (the merged variable-data document, 1.69)
+    // is embedded through ONE object copier per source → output, so the
+    // resources its pages share — the master form every record draws — are
+    // copied once, not once per page. pdf-lib's embedPage makes a fresh copier
+    // per call: 1,326 merged pages each pulled their own 5 MB copy of the
+    // master, 4 GB, "Array buffer allocation failed" at sheet 1 of 332.
+    // Mirrors PDFDocument.embedPages for one page at a time.
+    if (page.doc && page.doc.__ppsShared && PL.PDFPageEmbedder && PL.PDFEmbeddedPage && Array.isArray(out.embeddedPages)) {
+      const cache = out.__ppsEmbed || (out.__ppsEmbed = new Map());
+      let ent = cache.get(page.doc.context);
+      if (!ent) { ent = { copy: PL.PDFObjectCopier.for(page.doc.context, out.context).copy }; cache.set(page.doc.context, ent); }
+      const node = ent.copy(page.node);
+      const embedder = await PL.PDFPageEmbedder.for(node, bboxOf(pageBox(page)));
+      const ref = out.context.nextRef();
+      const ep = PL.PDFEmbeddedPage.of(ref, out, embedder);
+      out.embeddedPages.push(ep);
+      return ep;
+    }
+    return await out.embedPage(page, bboxOf(pageBox(page)));
+  }
   catch (e) { throw new Error(`${label || "page"}: could not be embedded (${e.message}) — the page is malformed; re-export it.`); }
 }
 
@@ -4729,6 +4749,7 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
   stripActiveContent(srcFront);
 
   ensurePageContents(srcFront);
+  srcFront.__ppsShared = !!spec.vdpSlug;   // merged variable-data source: pages share the master form — embed through one copier
   const nF = srcFront.getPageCount();
   if (nF < 1) throw new Error("Artwork PDF has no pages");
   const sides = spec.sides === 2 ? 2 : 1;
