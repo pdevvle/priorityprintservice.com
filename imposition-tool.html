@@ -293,7 +293,7 @@
 </style>
 </head>
 <body>
-<div class="imp-build">BUILD 2026-11-30 22:00 UTC · IMPOSE-V1.72</div>
+<div class="imp-build">BUILD 2026-12-01 02:00 UTC · IMPOSE-V1.73</div>
 <div id="pps-impose-root"></div>
 <script type="text/babel">
 // PRIORITY PRINT SERVICE — Auto-Imposition Tool v1
@@ -3812,6 +3812,8 @@ async function renderPageRaw(pdfjsPage, dpi) {
 async function forceGreyPagesBytes(bytes, pages, colour, process) {
   const doc = await loadPdf(bytes, "artwork");
   const n = doc.getPageCount();
+  // "all" / "odd" / "even" are resolved against the file as it is here (1.73)
+  if (typeof pages === "string") { const word = pages; pages = Array.from({ length: n }, (_, k) => k + 1).filter(pn => word === "all" || (pn % 2 === 1) === (word === "odd")); }
   const want = pages.filter(p => p >= 1 && p <= n);
   const label = colour ? "Rasterise pages" : "Force greyscale";
   if (!want.length) return { bytes, note: `${label}: no listed page exists in the ${n}-page file — nothing changed.` };
@@ -4643,9 +4645,10 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
     retouched = healSlug(spec.heal);
     if (retouched) spec = { ...spec, retouchSlug: retouched };
   }
-  const grey = parsePageList(spec.greyPages);
+  const greyWord = /^(all|odd|even)$/i.test(String(spec.greyPages || "").trim()) ? String(spec.greyPages).trim().toLowerCase() : null;
+  const grey = greyWord || parsePageList(spec.greyPages);
   if (grey.length && artBytes) {
-    await progress(`Rasterising ${grey.length} greyscale page${grey.length === 1 ? "" : "s"}`, 0.1);
+    await progress(greyWord ? `Rasterising ${greyWord} pages in greyscale` : `Rasterising ${grey.length} greyscale page${grey.length === 1 ? "" : "s"}`, 0.1);
     const r = await forceGreyPagesBytes(artBytes, grey);
     artBytes = r.bytes; greyNote = greyNote ? greyNote + " " + r.note : r.note;
   }
@@ -4690,7 +4693,7 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
       if (vdpInfo) {
         // The core plans from the full record count (spec.vdpPlan), so its
         // sheet totals and preview figures already speak for every record.
-        p.vdp = { pieces: vdpInfo.total, shown: vdpInfo.pieces, twoSided: vdpInfo.twoSided, mode: spec.multiMode };
+        p.vdp = { pieces: vdpInfo.total, shown: vdpInfo.pieces, twoSided: vdpInfo.twoSided, mode: spec.multiMode, gray: vdpInfo.gray ? vdpInfo.gray.side : null };
       }
       p.sheetsImposed = p.preview ? p.preview.total : Math.ceil(empties.total / (duplex ? 2 : 1));   // before any sheet sequence / slipsheets
       if (empties.total > 0 && empties.empty.length === empties.total && srcInk !== null && srcInk <= 0.002) {
@@ -5299,7 +5302,13 @@ function stripWhiteFills(doc, pageNos, opts) {
   // export sets its type `0 0 0 rg`; a RIP converts RGB black through its
   // profile to four colours, and 11 pt address type then prints with colour
   // fringes at the slightest misregister (1.70).
+  // opts.grayPages (1.73): on those pages EVERY colour operator becomes a
+  // DeviceGray one (rg / k / sc / scn → g, an RGB or CMYK `cs` → DeviceGray),
+  // in the page and in the forms it draws. Pictures are grayImagesOnPages().
   const doWhite = !opts || opts.white !== false, doK = !!(opts && opts.kNeutral);
+  const grayPages = opts && opts.grayPages && opts.grayPages.length ? new Set(opts.grayPages) : null;
+  let gOps = 0; const gLeft = { shading: 0, space: 0, inline: 0, shared: 0 };
+  const gfmt = x => String(+Math.min(1, Math.max(0, x)).toFixed(4));
   const ctx = doc.context, pages = doc.getPages();
   const nums = pageNos && pageNos.length ? [...new Set(pageNos)] : pages.map((_, i) => i + 1);
   const isNum = v => /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v);
@@ -5308,20 +5317,50 @@ function stripWhiteFills(doc, pageNos, opts) {
   const neutral = a => a.length === 3 && a.every(isNum) && Math.max(+a[0], +a[1], +a[2]) - Math.min(+a[0], +a[1], +a[2]) < 0.004;
   // One content stream → its rewritten text, or null when nothing changed
   // (or it carries an inline image the tokenizer must not touch).
-  const rewrite = src => {
+  const rewrite = (src, res, gray) => {
     const toks = tokenizeContent(src);
-    if (toks.some(t => t.k === "op" && t.v === "BI")) return { skip: true };
+    if (toks.some(t => t.k === "op" && t.v === "BI")) { if (gray) gLeft.inline++; return { skip: true }; }
     const out = []; let pend = [], white = false, hits = 0; const stack = [];
+    // grey mode: the fill / stroke colour-space KIND, so sc / scn know how many
+    // operands they carry ("?" = inherited from whatever drew this stream)
+    let fk = "?", sk = "?";
+    const csDict = gray && res ? asDict(ctx.lookup(res.get(PL.PDFName.of("ColorSpace")))) : null;
+    const kindOf = name => {
+      if (!name || name[0] !== "/") return "other";
+      const direct = csKind(ctx, PL.PDFName.of(name.slice(1)), 0).kind; if (direct !== "other") return direct;
+      try { return csDict ? csKind(ctx, csDict.get(PL.PDFName.of(name.slice(1))), 0).kind : "other"; } catch (e) { return "other"; }
+    };
     for (const t of toks) {
       if (t.k !== "op") { pend.push(t.v); continue; }
       const op = t.v;
-      if (op === "q") stack.push(white);
-      else if (op === "Q") white = stack.length ? stack.pop() : false;
+      if (op === "q") stack.push([white, fk, sk]);
+      else if (op === "Q") { const e = stack.length ? stack.pop() : [false, "?", "?"]; white = e[0]; fk = e[1]; sk = e[2]; }
       else if (op === "g") white = pend.length >= 1 && one(pend[pend.length - 1]);
       else if (op === "rg") white = pend.length >= 3 && pend.slice(-3).every(one);
       else if (op === "k") white = pend.length >= 4 && pend.slice(-4).every(zero);
       else if (op === "sc" || op === "scn") { const n = pend.filter(isNum); white = !pend.some(v => v.startsWith("/")) && (n.length === 1 ? one(n[0]) : n.length === 3 ? n.every(one) : n.length === 4 ? n.every(zero) : false); }
       else if (op === "cs") white = false;
+      if (gray) {
+        const fill = op === "rg" || op === "k" || op === "g" || op === "cs" || op === "sc" || op === "scn";
+        const nums = pend.filter(isNum).map(Number), allNum = nums.length === pend.length;
+        const setK = kd => { if (fill) fk = kd; else sk = kd; };
+        const G = fill ? "g" : "G";
+        if (op === "g" || op === "G") setK("gray");
+        else if ((op === "rg" || op === "RG") && allNum && nums.length === 3) {
+          out.push(`${neutral(pend) ? pend[0] : gfmt(0.299 * nums[0] + 0.587 * nums[1] + 0.114 * nums[2])} ${G}`); pend = []; hits++; gOps++; setK("gray"); continue;
+        } else if ((op === "k" || op === "K") && allNum && nums.length === 4) {
+          out.push(`${gfmt(1 - Math.min(1, 0.299 * nums[0] + 0.587 * nums[1] + 0.114 * nums[2] + nums[3]))} ${G}`); pend = []; hits++; gOps++; setK("gray"); continue;
+        } else if (op === "cs" || op === "CS") {
+          const kd = kindOf(pend[pend.length - 1]);
+          if (kd === "rgb" || kd === "cmyk") { out.push(`/DeviceGray ${op}`); pend = []; hits++; gOps++; setK(kd); continue; }   // kind kept: the sc that follows still carries 3 / 4 operands
+          setK(kd); if (kd !== "gray") gLeft.space++;
+        } else if (op === "sc" || op === "scn" || op === "SC" || op === "SCN") {
+          const kd = fill ? fk : sk;
+          const as = kd === "rgb" || (kd === "?" && allNum && nums.length === 3) ? "rgb" : kd === "cmyk" || (kd === "?" && allNum && nums.length === 4) ? "cmyk" : null;
+          if (as === "rgb" && allNum && nums.length === 3) { out.push(`${gfmt(0.299 * nums[0] + 0.587 * nums[1] + 0.114 * nums[2])} ${G}`); pend = []; hits++; gOps++; continue; }
+          if (as === "cmyk" && allNum && nums.length === 4) { out.push(`${gfmt(1 - Math.min(1, 0.299 * nums[0] + 0.587 * nums[1] + 0.114 * nums[2] + nums[3]))} ${G}`); pend = []; hits++; gOps++; continue; }
+        } else if (op === "sh") gLeft.shading++;
+      }
       if (doK && (op === "rg" || op === "RG") && neutral(pend)) { out.push(`${pend[0]} ${op === "rg" ? "g" : "G"}`); pend = []; hits++; kOps++; continue; }
       if (doWhite && WHITE_FILL_OPS[op] && white) { out.push(pend.concat(WHITE_FILL_OPS[op]).join(" ")); pend = []; hits++; removed++; continue; }
       out.push(pend.concat(op).join(" ")); pend = [];
@@ -5331,65 +5370,436 @@ function stripWhiteFills(doc, pageNos, opts) {
   };
   // Form XObjects the page draws (Chrome wraps each image in one; other
   // exporters put the whole page in one): rewritten in place, once each.
-  const seenForms = new Set();
-  const doForms = (res, depth) => {
+  // Colour pages go first, so a form a colour page and a grey page both draw
+  // is settled in colour and counted, never greyed behind the colour page.
+  const seenForms = new Map();
+  const doForms = (res, depth, gray) => {
     const xo = res ? asDict(ctx.lookup(res.get(PL.PDFName.of("XObject")))) : null;
     if (!xo || depth > 6) return;
     for (const [, ref] of xo.entries()) {
-      if (!(ref instanceof PL.PDFRef) || seenForms.has(ref.toString())) continue;
-      seenForms.add(ref.toString());
+      if (!(ref instanceof PL.PDFRef)) continue;
+      if (seenForms.has(ref.toString())) { if (gray && seenForms.get(ref.toString()) === false) gLeft.shared++; continue; }
       const st = ctx.lookup(ref);
       if (!(st instanceof PL.PDFStream) || String(st.dict.get(PL.PDFName.of("Subtype"))) !== "/Form") continue;
+      seenForms.set(ref.toString(), !!gray);
+      const fres = asDict(ctx.lookup(st.dict.get(PL.PDFName.of("Resources")))) || res;
       try {
-        const r = rewrite(streamText(st));
+        const r = rewrite(streamText(st), fres, gray);
         if (r && r.text != null) {
           const d = {};
           for (const [k, v] of st.dict.entries()) { const nm = k.toString(); if (nm !== "/Filter" && nm !== "/Length" && nm !== "/DecodeParms") d[nm.slice(1)] = v; }
           ctx.assign(ref, ctx.flateStream(r.text, d));
         }
       } catch (e) { /* an unreadable form is left exactly as it is */ }
-      doForms(asDict(ctx.lookup(st.dict.get(PL.PDFName.of("Resources")))), depth + 1);
+      doForms(fres, depth + 1, gray);
     }
   };
-  for (const pno of nums) {
+  const order = grayPages ? [...nums].sort((a, b) => (grayPages.has(a) ? 1 : 0) - (grayPages.has(b) ? 1 : 0)) : nums;
+  for (const pno of order) {
     const page = pages[pno - 1]; if (!page) continue;
+    const gray = !!(grayPages && grayPages.has(pno));
     const src = pageContentText(page);
-    const r = src ? rewrite(src) : null;
+    const r = src ? rewrite(src, pageResources(page.node), gray) : null;
     if (r && r.skip) { skipped++; continue; }
     if (r && r.text != null) { page.node.set(PL.PDFName.of("Contents"), ctx.register(ctx.flateStream(r.text))); touched++; }
-    try { doForms(pageResources(page.node), 0); } catch (e) { /* forms are best-effort */ }
+    try { doForms(pageResources(page.node), 0, gray); } catch (e) { /* forms are best-effort */ }
   }
-  return { removed, pages: touched, skipped, kOps };
+  return { removed, pages: touched, skipped, kOps, gOps, gLeft };
+}
+// ── Black only for chosen variable pages (1.73) ─────────────────────────────
+// "Force greyscale" rasterises a whole page at 300 DPI; on a merged variable
+// job that turns the master grey too and builds a picture per record. This
+// path converts the variable page's OWN content instead: each picture becomes
+// a DeviceGray picture at its own resolution, each colour operator becomes a
+// DeviceGray one — so that side separates to the black plate and the master
+// under it keeps its colour.
+//
+// A JPEG is not re-compressed: a baseline Y Cb Cr JPEG already stores the
+// greyscale picture as its first component, so the Y coefficients are lifted
+// out of the entropy stream and written back as a one-component JPEG — the
+// same quantised values, bit for bit, with the two colour channels gone.
+const JPEG_DC_LUM = { bits: [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], vals: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] };
+const JPEG_AC_LUM = { bits: [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d], vals: [
+  0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+  0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+  0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+  0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+  0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+  0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+  0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+  0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+  0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+  0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+  0xf9, 0xfa] };
+function jpegHuffDec(bits, vals) {
+  const LB = 9, lut = new Int16Array(1 << LB).fill(-1);          // (length << 8) | symbol for codes of ≤ 9 bits
+  const maxcode = new Int32Array(18).fill(-1), mincode = new Int32Array(17), valptr = new Int32Array(17);
+  let code = 0, k = 0;
+  for (let l = 1; l <= 16; l++) {
+    valptr[l] = k; mincode[l] = code;
+    for (let j = 0; j < bits[l - 1]; j++, k++, code++) {
+      if (l <= LB) { const base = code << (LB - l), span = 1 << (LB - l); for (let f = 0; f < span; f++) lut[base + f] = (l << 8) | vals[k]; }
+    }
+    maxcode[l] = bits[l - 1] ? code - 1 : -1;
+    code <<= 1;
+  }
+  return { lut, maxcode, mincode, valptr, vals };
+}
+function jpegHuffEnc(bits, vals) {
+  const code = new Uint16Array(256), len = new Uint8Array(256);
+  let c = 0, k = 0;
+  for (let l = 1; l <= 16; l++) { for (let j = 0; j < bits[l - 1]; j++, k++, c++) { code[vals[k]] = c; len[vals[k]] = l; } c <<= 1; }
+  return { code, len };
+}
+let JPEG_ENC_TABLES = null;
+// → Uint8Array (a one-component baseline JPEG holding the source's Y channel)
+// or null when the file is not a shape this lifts exactly: progressive,
+// arithmetic, lossless, 12-bit, not three components, RGB-coded (Adobe
+// transform 0), split over several scans, or damaged. The caller then decodes.
+function jpegLumaOnly(b) {
+  if (!b || b.length < 4 || b[0] !== 0xFF || b[1] !== 0xD8) return null;
+  let i = 2, sof = null, sos = null, dri = 0, adobe = null, app0 = null, dataStart = -1;
+  const qt = {}, ht = {};
+  while (i + 4 <= b.length) {
+    if (b[i] !== 0xFF) return null;
+    const m = b[i + 1];
+    if (m === 0xFF) { i++; continue; }                             // fill byte
+    const L = (b[i + 2] << 8) | b[i + 3], p = i + 4, end = i + 2 + L;
+    if (L < 2 || end > b.length) return null;
+    if (m === 0xC0 || m === 0xC1) {
+      const nf = b[p + 5];
+      sof = { prec: b[p], h: (b[p + 1] << 8) | b[p + 2], w: (b[p + 3] << 8) | b[p + 4], comps: [] };
+      for (let k = 0; k < nf; k++) sof.comps.push({ id: b[p + 6 + 3 * k], H: b[p + 7 + 3 * k] >> 4, V: b[p + 7 + 3 * k] & 15, tq: b[p + 8 + 3 * k] });
+    } else if (m >= 0xC2 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) return null;   // progressive / lossless / arithmetic
+    else if (m === 0xC4) {
+      let q = p;
+      while (q + 17 <= end) { const id = b[q]; let n = 0; for (let k = 1; k <= 16; k++) n += b[q + k]; if (q + 17 + n > end) return null; ht[id] = { bits: b.subarray(q + 1, q + 17), vals: b.subarray(q + 17, q + 17 + n) }; q += 17 + n; }
+    } else if (m === 0xDB) {
+      let q = p;
+      while (q + 65 <= end) { const pq = b[q] >> 4, tq = b[q] & 15; if (pq) return null; qt[tq] = b.subarray(q + 1, q + 65); q += 65; }
+    } else if (m === 0xDD) dri = (b[p] << 8) | b[p + 1];
+    else if (m === 0xE0 && !app0 && L >= 16 && b[p] === 0x4A && b[p + 1] === 0x46 && b[p + 2] === 0x49 && b[p + 3] === 0x46) app0 = b.subarray(i, end);
+    else if (m === 0xEE && L >= 14 && b[p] === 0x41 && b[p + 1] === 0x64 && b[p + 2] === 0x6F && b[p + 3] === 0x62 && b[p + 4] === 0x65) adobe = b[p + 11];
+    else if (m === 0xDA) {
+      const ns = b[p]; sos = { comps: [] };
+      for (let k = 0; k < ns; k++) sos.comps.push({ id: b[p + 1 + 2 * k], td: b[p + 2 + 2 * k] >> 4, ta: b[p + 2 + 2 * k] & 15 });
+      if (b[p + 1 + 2 * ns] !== 0 || b[p + 2 + 2 * ns] !== 63) return null;
+      dataStart = end; break;
+    }
+    i = end;
+  }
+  if (!sof || !sos || dataStart < 0 || sof.prec !== 8 || sof.comps.length !== 3 || sos.comps.length !== 3 || !sof.w || !sof.h) return null;
+  if (adobe !== null && adobe !== 1) return null;                    // Adobe RGB-coded (0) or YCCK (2)
+  if (adobe === null && sof.comps[0].id === 0x52 && sof.comps[1].id === 0x47 && sof.comps[2].id === 0x42) return null;   // components named R G B
+  const Y = sof.comps[0];
+  if (!qt[Y.tq]) return null;
+  const Hmax = Math.max(...sof.comps.map(c => c.H)), Vmax = Math.max(...sof.comps.map(c => c.V));
+  if (Y.H !== Hmax || Y.V !== Vmax || Hmax > 4 || Vmax > 4 || sof.comps.some(c => !c.H || !c.V)) return null;
+  const scan = [];
+  for (const sc of sos.comps) {
+    const fc = sof.comps.find(c => c.id === sc.id); if (!fc || !ht[sc.td] || !ht[0x10 | sc.ta]) return null;
+    scan.push({ H: fc.H, V: fc.V, isY: fc === Y, dc: jpegHuffDec(ht[sc.td].bits, ht[sc.td].vals), ac: jpegHuffDec(ht[0x10 | sc.ta].bits, ht[0x10 | sc.ta].vals) });
+  }
+  const mcusX = Math.ceil(sof.w / (8 * Hmax)), mcusY = Math.ceil(sof.h / (8 * Vmax));
+  const bw = mcusX * Y.H, bh = mcusY * Y.V;
+  const coef = new Int16Array(bw * bh * 64);
+
+  // ── decode: every block is walked, only Y is kept ──
+  let pos = dataStart, bitBuf = 0, bitCnt = 0, marker = false;
+  const N = b.length;
+  const fill = () => {
+    while (bitCnt <= 24) {
+      let c = 0;
+      if (!marker && pos < N) {
+        c = b[pos];
+        if (c === 0xFF) { if (b[pos + 1] === 0) pos += 2; else { marker = true; c = 0; } }
+        else pos++;
+      }
+      bitBuf = (bitBuf << 8) | c; bitCnt += 8;
+    }
+  };
+  const sym = t => {
+    if (bitCnt < 16) fill();
+    const e = t.lut[(bitBuf >>> (bitCnt - 9)) & 511];
+    if (e >= 0) { bitCnt -= e >> 8; return e & 255; }
+    let code = (bitBuf >>> (bitCnt - 9)) & 511;
+    for (let l = 10; l <= 16; l++) {
+      code = (code << 1) | ((bitBuf >>> (bitCnt - l)) & 1);
+      if (code <= t.maxcode[l]) { bitCnt -= l; return t.vals[t.valptr[l] + code - t.mincode[l]]; }
+    }
+    return -1;
+  };
+  const recv = s => { if (bitCnt < 16) fill(); const v = (bitBuf >>> (bitCnt - s)) & ((1 << s) - 1); bitCnt -= s; return v < (1 << (s - 1)) ? v - (1 << s) + 1 : v; };
+  let predY = 0, rst = 0;
+  const total = mcusX * mcusY;
+  for (let mcu = 0; mcu < total; mcu++) {
+    if (dri && mcu && mcu % dri === 0) {
+      // restart: drop the padding bits, step over RSTn, predictors back to zero
+      bitBuf = 0; bitCnt = 0; marker = false;
+      if (b[pos] !== 0xFF || (b[pos + 1] & 0xF8) !== 0xD0) return null;
+      pos += 2; predY = 0; rst++;
+    }
+    const mx = mcu % mcusX, my = (mcu / mcusX) | 0;
+    for (const c of scan) {
+      for (let v = 0; v < c.V; v++) for (let h = 0; h < c.H; h++) {
+        const s = sym(c.dc); if (s < 0 || s > 11) return null;
+        if (c.isY) {
+          const base = ((my * c.V + v) * bw + (mx * c.H + h)) * 64;
+          if (s) predY += recv(s);
+          coef[base] = predY;
+          for (let k = 1; k < 64;) {
+            const rs = sym(c.ac); if (rs < 0) return null;
+            const r = rs >> 4, z = rs & 15;
+            if (!z) { if (r === 15) { k += 16; continue; } break; }
+            k += r; if (k > 63) return null;
+            coef[base + k] = recv(z); k++;
+          }
+        } else {
+          if (s) { if (bitCnt < 16) fill(); bitCnt -= s; }
+          for (let k = 1; k < 64;) {
+            const rs = sym(c.ac); if (rs < 0) return null;
+            const r = rs >> 4, z = rs & 15;
+            if (!z) { if (r === 15) { k += 16; continue; } break; }
+            k += r; if (k > 63) return null;
+            if (bitCnt < 16) fill(); bitCnt -= z; k++;
+          }
+        }
+      }
+    }
+  }
+
+  if (!marker && pos >= N) return null;                              // ran off the end: truncated — let the decode path have it
+  // ── encode: one component, blocks in raster order ──
+  if (!JPEG_ENC_TABLES) JPEG_ENC_TABLES = { dc: jpegHuffEnc(JPEG_DC_LUM.bits, JPEG_DC_LUM.vals), ac: jpegHuffEnc(JPEG_AC_LUM.bits, JPEG_AC_LUM.vals) };
+  const E = JPEG_ENC_TABLES;
+  const head = [];
+  const seg = (m, body) => { head.push(0xFF, m, ((body.length + 2) >> 8) & 255, (body.length + 2) & 255, ...body); };
+  head.push(0xFF, 0xD8);
+  if (app0) head.push(...app0); else seg(0xE0, [0x4A, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]);
+  seg(0xDB, [0, ...qt[Y.tq]]);
+  seg(0xC0, [8, sof.h >> 8, sof.h & 255, sof.w >> 8, sof.w & 255, 1, 1, 0x11, 0]);
+  seg(0xC4, [0x00, ...JPEG_DC_LUM.bits, ...JPEG_DC_LUM.vals]);
+  seg(0xC4, [0x10, ...JPEG_AC_LUM.bits, ...JPEG_AC_LUM.vals]);
+  seg(0xDA, [1, 1, 0x00, 0, 63, 0]);
+  let out = new Uint8Array(head.length + Math.ceil(b.length * 1.25) + 4096);
+  out.set(head, 0);
+  let o = head.length, acc = 0, nb = 0;
+  const put = (code, len) => {
+    acc = (acc << len) | code; nb += len;
+    while (nb >= 8) { const byte = (acc >>> (nb - 8)) & 255; out[o++] = byte; if (byte === 255) out[o++] = 0; nb -= 8; }
+  };
+  const cols = Math.ceil(sof.w / 8), rows = Math.ceil(sof.h / 8);
+  let prev = 0;
+  for (let by = 0; by < rows; by++) for (let bx = 0; bx < cols; bx++) {
+    if (o + 512 > out.length) { const g = new Uint8Array(out.length * 2); g.set(out.subarray(0, o), 0); out = g; }
+    const base = (by * bw + bx) * 64;
+    const d = coef[base] - prev; prev = coef[base];
+    const ds = d ? 32 - Math.clz32(d < 0 ? -d : d) : 0;
+    put(E.dc.code[ds], E.dc.len[ds]);
+    if (ds) put((d < 0 ? d - 1 : d) & ((1 << ds) - 1), ds);
+    let run = 0;
+    for (let k = 1; k < 64; k++) {
+      const v = coef[base + k];
+      if (!v) { run++; continue; }
+      while (run > 15) { put(E.ac.code[0xF0], E.ac.len[0xF0]); run -= 16; }
+      const s = 32 - Math.clz32(v < 0 ? -v : v);
+      if (s > 10) return null;
+      const rs = (run << 4) | s;
+      put(E.ac.code[rs], E.ac.len[rs]);
+      put((v < 0 ? v - 1 : v) & ((1 << s) - 1), s);
+      run = 0;
+    }
+    if (run) put(E.ac.code[0], E.ac.len[0]);
+  }
+  if (nb) put((1 << (8 - nb)) - 1, 8 - nb);
+  out[o++] = 0xFF; out[o++] = 0xD9;
+  return out.subarray(0, o);
+}
+// What a colour space is, for the purposes of going grey.
+function csKind(ctx, cs, depth) {
+  const o = cs instanceof PL.PDFRef ? ctx.lookup(cs) : cs;
+  if (!o || (depth || 0) > 4) return { kind: "other" };
+  if (o instanceof PL.PDFName) {
+    const n = String(o);
+    return { kind: n === "/DeviceRGB" || n === "/RGB" || n === "/CalRGB" ? "rgb" : n === "/DeviceGray" || n === "/G" || n === "/CalGray" ? "gray" : n === "/DeviceCMYK" || n === "/CMYK" ? "cmyk" : "other" };
+  }
+  if (o instanceof PL.PDFArray && o.size() >= 1) {
+    const fam = String(o.get(0));
+    if (fam === "/CalRGB" || fam === "/DeviceRGB") return { kind: "rgb" };
+    if (fam === "/CalGray" || fam === "/DeviceGray") return { kind: "gray" };
+    if (fam === "/DeviceCMYK") return { kind: "cmyk" };
+    if (fam === "/ICCBased") { const st = ctx.lookup(o.get(1)); const N = st && st.dict ? st.dict.get(PL.PDFName.of("N")) : null; const n = N && typeof N.asNumber === "function" ? N.asNumber() : 0; return { kind: n === 3 ? "rgb" : n === 1 ? "gray" : n === 4 ? "cmyk" : "other" }; }
+    if ((fam === "/Indexed" || fam === "/I") && o.size() >= 4) return { kind: "indexed", base: csKind(ctx, o.get(1), (depth || 0) + 1).kind, arr: o };
+  }
+  return { kind: "other" };
+}
+const LUMA = (r, g, b) => (r * 0.299 + g * 0.587 + b * 0.114 + 0.5) | 0;
+// PNG row filters undone (Flate images written with /Predictor ≥ 10).
+function pngUnpredict(d, rowBytes, bpp) {
+  const rows = Math.floor(d.length / (rowBytes + 1)); const out = new Uint8Array(rows * rowBytes);
+  for (let y = 0; y < rows; y++) {
+    const f = d[y * (rowBytes + 1)], s = y * (rowBytes + 1) + 1, t = y * rowBytes, up = t - rowBytes;
+    for (let x = 0; x < rowBytes; x++) {
+      const a = x >= bpp ? out[t + x - bpp] : 0, u = y ? out[up + x] : 0, c = y && x >= bpp ? out[up + x - bpp] : 0;
+      let p = 0;
+      if (f === 1) p = a; else if (f === 2) p = u; else if (f === 3) p = (a + u) >> 1;
+      else if (f === 4) { const pa = Math.abs(u - c), pb = Math.abs(a - c), pc = Math.abs(a + u - 2 * c); p = pa <= pb && pa <= pc ? a : pb <= pc ? u : c; }
+      out[t + x] = (d[s + x] + p) & 255;
+    }
+  }
+  return out;
+}
+// One image XObject → greyscale, in place (same object number, so every page
+// that draws it follows). → { how: "jpeg" | "pixels" | "palette" | "already" | "left", why }
+async function grayImageObject(ctx, ref) {
+  const st = ctx.lookup(ref);
+  if (!(st instanceof PL.PDFStream)) return { how: "left", why: "not a stream" };
+  const D = st.dict, nm = k => PL.PDFName.of(k);
+  const num = k => { const v = D.lookup(nm(k)); return v && typeof v.asNumber === "function" ? v.asNumber() : null; };
+  if (String(D.lookup(nm("ImageMask")) || "") === "true") return { how: "already" };          // a stencil: takes the fill colour
+  const filt = D.lookup(nm("Filter"));
+  const filters = !filt ? [] : filt instanceof PL.PDFArray ? filt.asArray().map(String) : [String(filt)];
+  const kind = csKind(ctx, D.get(nm("ColorSpace")), 0);
+  if (kind.kind === "gray" || (kind.kind === "indexed" && kind.base === "gray")) return { how: "already" };
+  if (filters.some(f => f === "/CCITTFaxDecode" || f === "/JBIG2Decode")) return { how: "already" };
+  const w = num("Width"), h = num("Height"), bpc = num("BitsPerComponent");
+  const dec = D.lookup(nm("Decode"));
+  if (dec instanceof PL.PDFArray && dec.asArray().some((v, i) => typeof v.asNumber !== "function" || Math.abs(v.asNumber() - (i % 2)) > 1e-6)) return { how: "left", why: "a /Decode array that remaps its colours" };
+  if (D.lookup(nm("Mask")) instanceof PL.PDFArray) return { how: "left", why: "a colour-key mask" };
+  const carry = () => { const d = {}; for (const [k, v] of D.entries()) { const n = k.toString(); if (!["/Filter", "/Length", "/DecodeParms", "/ColorSpace", "/Decode"].includes(n)) d[n.slice(1)] = v; } return d; };
+  // an Indexed picture over RGB: only the palette changes, the pixels stay
+  if (kind.kind === "indexed") {
+    if (kind.base !== "rgb") return { how: "left", why: "an indexed palette that is not RGB" };
+    const lk = ctx.lookup(kind.arr.get(3)); let pal = null;
+    try { pal = lk instanceof PL.PDFStream ? PL.decodePDFRawStream(lk).decode() : lk && typeof lk.asBytes === "function" ? lk.asBytes() : null; } catch (e) { pal = null; }
+    if (!pal || pal.length < 3) return { how: "left", why: "an unreadable palette" };
+    const n = Math.floor(pal.length / 3), g = new Uint8Array(n);
+    for (let i = 0; i < n; i++) g[i] = LUMA(pal[3 * i], pal[3 * i + 1], pal[3 * i + 2]);
+    const hex = Array.from(g, x => x.toString(16).padStart(2, "0")).join("");
+    D.set(nm("ColorSpace"), ctx.obj([nm("Indexed"), nm("DeviceGray"), PL.PDFNumber.of(n - 1), PL.PDFHexString.of(hex)]));
+    return { how: "palette" };
+  }
+  if (kind.kind !== "rgb") return { how: "left", why: kind.kind === "cmyk" ? "a CMYK picture" : "a colour space that is not RGB" };
+  if (bpc !== 8 || !(w > 0) || !(h > 0)) return { how: "left", why: `a ${bpc}-bit picture` };
+  if (filters.length === 1 && filters[0] === "/DCTDecode") {
+    const raw = st instanceof PL.PDFRawStream ? st.contents : st.getContents();
+    const y = jpegLumaOnly(raw);
+    if (y) {
+      ctx.assign(ref, PL.PDFRawStream.of(ctx.obj({ ...carry(), Filter: "DCTDecode", ColorSpace: "DeviceGray" }), y));
+      return { how: "jpeg", before: raw.length, after: y.length };
+    }
+    // a JPEG this cannot lift exactly (progressive …): decoded by the browser,
+    // stored without loss as a greyscale picture of the same pixel size
+    let bmp = null;
+    try { bmp = await createImageBitmap(new Blob([raw], { type: "image/jpeg" })); } catch (e) { return { how: "left", why: "a JPEG the browser could not decode" }; }
+    if (bmp.width !== w || bmp.height !== h) { try { bmp.close(); } catch (e) {} return { how: "left", why: "a JPEG whose size disagrees with its PDF entry" }; }
+    const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+    const cx = cv.getContext("2d", { willReadFrequently: true }); cx.drawImage(bmp, 0, 0); try { bmp.close(); } catch (e) {}
+    const px = cx.getImageData(0, 0, w, h).data, g = new Uint8Array(w * h);
+    for (let i = 0, j = 0; j < g.length; i += 4, j++) g[j] = LUMA(px[i], px[i + 1], px[i + 2]);
+    cv.width = cv.height = 0;
+    ctx.assign(ref, ctx.flateStream(g, { ...carry(), ColorSpace: "DeviceGray" }));
+    return { how: "pixels", before: raw.length };
+  }
+  if (!filters.length || (filters.length === 1 && filters[0] === "/FlateDecode")) {
+    let d = null;
+    try { d = filters.length ? PL.decodePDFRawStream(st).decode() : (st instanceof PL.PDFRawStream ? st.contents : st.getContents()); } catch (e) { return { how: "left", why: "an unreadable picture stream" }; }
+    const dp = D.lookup(nm("DecodeParms")); const pd = dp instanceof PL.PDFArray ? ctx.lookup(dp.get(0)) : dp;
+    const pv = pd && pd.lookup ? pd.lookup(nm("Predictor")) : null; const pred = pv && typeof pv.asNumber === "function" ? pv.asNumber() : 1;
+    if (pred >= 10) d = pngUnpredict(d, w * 3, 3);
+    else if (pred !== 1) return { how: "left", why: "a TIFF-predicted picture" };
+    if (d.length < w * h * 3) return { how: "left", why: "a picture shorter than its size says" };
+    const g = new Uint8Array(w * h);
+    for (let i = 0, j = 0; j < g.length; i += 3, j++) g[j] = LUMA(d[i], d[i + 1], d[i + 2]);
+    ctx.assign(ref, ctx.flateStream(g, { ...carry(), ColorSpace: "DeviceGray" }));
+    return { how: "pixels" };
+  }
+  return { how: "left", why: `a ${filters.join("+").replace(/\//g, "")} picture` };
+}
+// The pictures on `pageNos` → greyscale. A picture that a page in
+// `colourPageNos` also draws is left alone and counted, never greyed behind
+// that page's back. → { jpeg, pixels, palette, already, left: [why…], shared, saved }
+async function grayImagesOnPages(doc, pageNos, colourPageNos, onStep) {
+  const ctx = doc.context, pages = doc.getPages();
+  const walk = (res, depth, fn, seen) => {
+    const xo = res ? asDict(ctx.lookup(res.get(PL.PDFName.of("XObject")))) : null;
+    if (!xo || depth > 8) return;
+    for (const [, ref] of xo.entries()) {
+      if (!(ref instanceof PL.PDFRef) || seen.has(ref.toString())) continue;
+      seen.add(ref.toString());
+      const st = ctx.lookup(ref); if (!(st instanceof PL.PDFStream)) continue;
+      const sub = String(st.dict.get(PL.PDFName.of("Subtype")) || "");
+      if (sub === "/Image") fn(ref);
+      else if (sub === "/Form") walk(asDict(ctx.lookup(st.dict.get(PL.PDFName.of("Resources")))) || res, depth + 1, fn, seen);
+    }
+  };
+  const keep = new Set(), seenC = new Set();
+  for (const pno of colourPageNos || []) { const pg = pages[pno - 1]; if (pg) walk(pageResources(pg.node), 0, r => keep.add(r.toString()), seenC); }
+  const todo = [], seenG = new Set();
+  for (const pno of pageNos) { const pg = pages[pno - 1]; if (pg) walk(pageResources(pg.node), 0, r => todo.push({ ref: r, pno }), seenG); }
+  const out = { jpeg: 0, pixels: 0, palette: 0, already: 0, shared: 0, left: [], before: 0, after: 0 };
+  for (let i = 0; i < todo.length; i++) {
+    const { ref, pno } = todo[i];
+    if (onStep && i % 8 === 0) await onStep(i, todo.length);
+    if (keep.has(ref.toString())) { out.shared++; continue; }
+    let r;
+    try { r = await grayImageObject(ctx, ref); } catch (e) { r = { how: "left", why: "an error: " + e.message }; }
+    if (r.how === "left") out.left.push(`page ${pno}: ${r.why}`); else out[r.how]++;
+    if (r.how === "jpeg") { out.before += r.before; out.after += r.after; }
+  }
+  return out;
+}
+// RGB on the given pages only (the census of a whole file is rgbCensus).
+function rgbCensusPages(doc, pageNos) {
+  const ctx = doc.context, pages = doc.getPages(), seen = new Set();
+  let images = 0, ops = 0;
+  const visit = (res, depth) => {
+    const xo = res ? asDict(ctx.lookup(res.get(PL.PDFName.of("XObject")))) : null;
+    if (!xo || depth > 8) return;
+    for (const [, ref] of xo.entries()) {
+      const key = String(ref); if (seen.has(key)) continue; seen.add(key);
+      const st = ctx.lookup(ref); if (!(st instanceof PL.PDFStream)) continue;
+      const sub = String(st.dict.get(PL.PDFName.of("Subtype")) || "");
+      if (sub === "/Image") { if (isRGBColorSpace(ctx, st.dict.get(PL.PDFName.of("ColorSpace")), 0)) images++; }
+      else if (sub === "/Form") { const fr = asDict(ctx.lookup(st.dict.get(PL.PDFName.of("Resources")))) || res; ops += countRGBOps(streamText(st), fr, ctx); visit(fr, depth + 1); }
+    }
+  };
+  for (const pno of [...new Set(pageNos)]) { const pg = pages[pno - 1]; if (!pg) continue; const res = pageResources(pg.node); ops += countRGBOps(pageContentText(pg), res, ctx); visit(res, 0); }
+  return { images, ops };
 }
 // How the RECORDS go onto the sheet (1.71). The master repeats under every
 // record whatever this says; "repeat" is not a record style, so it reads gang.
-// Which variable pages go on a side (1.72): a dropdown for all / odd / even
-// (/ none on the back); "Custom pages…" opens the box for a typed run
-// ("1-50", "3, 7, 9") — the same grammar as before, the value is still the
-// one string vdpPageList() reads, so setups and the engine are untouched.
-function VdpPagePick({ value, onChange, side, total }) {
-  const back = side === "back";
+// A page rule (1.72, generalised 1.73): a dropdown for all / odd / even
+// (and "none" where it means something); "Custom pages…" opens the box for a
+// typed run ("1-50", "3, 7, 9"). The value stays the one string the engine
+// reads, so setups and the spec are untouched. `name` gives the selectors:
+// select[data-<name>] (its value = the rule) and [data-<name>-custom].
+function PagePick({ value, onChange, total, name, none, noneValue, placeholder }) {
   const v = String(value == null ? "" : value).trim().toLowerCase();
-  const named = v === "all" || v === "odd" || v === "even" ? v : back && (v === "none" || v === "") ? "none" : null;
+  const isNone = none != null && (v === "" || v === "none");
+  const named = v === "all" || v === "odd" || v === "even" ? v : isNone ? "none" : null;
   // Custom stays open while its box is being edited (clearing it to retype
   // must not close it); a rule set from outside — the drop, a setup — closes it.
   const [open, setOpen] = useState(false);
   const typed = useRef(false);
   useEffect(() => { if (!typed.current && named) setOpen(false); typed.current = false; }, [value]);
   const key = open || !named ? "custom" : named;
-  const pick = k => { setOpen(k === "custom"); onChange(k === "custom" ? (total ? `1-${total}` : "1-") : k); };
-  const attr = back ? { "data-vdp-back": key } : { "data-vdp-front": key };
-  const cattr = back ? { "data-vdp-back-custom": "" } : { "data-vdp-front-custom": "" };
+  const pick = k => { setOpen(k === "custom"); onChange(k === "custom" ? (total ? `1-${total}` : "1-") : k === "none" ? (noneValue == null ? "none" : noneValue) : k); };
   return (<div>
-    <select value={key} onChange={e => pick(e.target.value)} {...attr}>
-      {back && <option value="none">None — nothing variable on the back</option>}
+    <select value={key} onChange={e => pick(e.target.value)} {...{ ["data-" + name]: key }}>
+      {none != null && <option value="none">{none}</option>}
       <option value="all">All pages</option>
       <option value="odd">Odd pages — 1, 3, 5 …</option>
       <option value="even">Even pages — 2, 4, 6 …</option>
       <option value="custom">Custom pages…</option>
     </select>
-    {key === "custom" && <input type="text" value={value} {...cattr} onChange={e => { typed.current = true; onChange(e.target.value); }} placeholder="1-50 · 3, 7, 9 · 5x2" style={{ marginTop: 6 }} />}
+    {key === "custom" && <input type="text" value={value} {...{ ["data-" + name + "-custom"]: "" }} onChange={e => { typed.current = true; onChange(e.target.value); }} placeholder={placeholder || "1-50 · 3, 7, 9 · 5x2"} style={{ marginTop: 6 }} />}
   </div>);
+}
+function VdpPagePick({ value, onChange, side, total }) {
+  return side === "back"
+    ? <PagePick value={value} onChange={onChange} total={total} name="vdp-back" none="None — nothing variable on the back" noneValue="none" />
+    : <PagePick value={value} onChange={onChange} total={total} name="vdp-front" />;
 }
 const VDP_STYLES = [
   { v: "gang", l: "Unique" },
@@ -5456,10 +5866,13 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
   const notes = [];
   const fontsMissing = [];
   notes.push(...fontNotes(vdoc, "variable data file", spec, fontsMissing));
+  // Black only (1.73): which variable pages lose their colour.
+  const gsel = v.gray === "front" || v.gray === "back" || v.gray === "both" ? v.gray : null;
+  const usedPages = [...new Set([...rc.front, ...rc.back].filter(Boolean))];
+  const grayPages = gsel ? [...new Set([...(gsel !== "back" ? rc.front : []), ...(gsel !== "front" ? rc.back : [])].filter(Boolean))] : [];
   let stripped = null;
-  if (v.stripWhite !== false || v.kBlack !== false) {
-    const used = [...new Set([...rc.front, ...rc.back].filter(Boolean))];
-    stripped = stripWhiteFills(vdoc, used, { white: v.stripWhite !== false, kNeutral: v.kBlack !== false });
+  if (v.stripWhite !== false || v.kBlack !== false || grayPages.length) {
+    stripped = stripWhiteFills(vdoc, usedPages, { white: v.stripWhite !== false, kNeutral: v.kBlack !== false, grayPages });
   }
   const out = await PL.PDFDocument.create();
   const mFront = mdoc.getPage(0);
@@ -5478,6 +5891,15 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
     : Array.from({ length: Math.min(rc.pieces, +pick >= 1 ? Math.floor(+pick) : rc.pieces) }, (_, i) => i);
   const n = recs.length;
   const firstRun = recs.every((r, j) => r === j);        // the first n records, as every build before 1.71 merged
+  // Pictures on the black-only pages of the records being merged (a preview
+  // converts only what it shows; the full run converts them all).
+  let grayRep = null, grayDone = [];
+  if (grayPages.length) {
+    const gset = new Set(grayPages);
+    grayDone = [...new Set(recs.flatMap(r => [rc.front[r], rc.back.length ? rc.back[r] : 0]).filter(pn => pn && gset.has(pn)))];
+    grayRep = await grayImagesOnPages(vdoc, grayDone, usedPages.filter(pn => !gset.has(pn)),
+      (k, tot) => progress(`Converting pictures to black only — ${k + 1} of ${tot}`, 0.07 + 0.01 * k / tot));
+  }
   const cache = new Map();
   const ov = async pno => {
     if (!cache.has(pno)) { const pg = vdoc.getPage(pno - 1); cache.set(pno, { form: await embedPageBox(out, pg, `variable page ${pno}`), box: pageBox(pg) }); }
@@ -5538,11 +5960,27 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
   notes.unshift(`VARIABLE DATA: ${rc.pieces} record${rc.pieces === 1 ? "" : "s"} from "${v.name || "variable file"}" (${total} pages) over the master's page 1${twoSided ? (bdoc ? " and the back file" : mBack ? " and page 2" : " (no master back — back is the variable page alone)") : ""}: front ← variable pages ${d(rc.front)}${rc.back.length ? `, back ← ${d(rc.back)}` : ""}; ${blend === PL.BlendMode.Multiply ? "MULTIPLY blend (white in the variable page vanishes)" : "NORMAL blend (the variable page is opaque)"}; anchored ${anchor}${dx || dy ? ` shifted ${(+v.dx || 0)}″ right ${(+v.dy || 0)}″ down` : ""}${rot ? `, turned ${rot}° clockwise` : ""}${sc !== 1 ? `, scale ${Math.round(sc * 100)}%` : ""}.`
     + (stripped && v.stripWhite !== false ? ` White fills removed: ${stripped.removed} on ${stripped.pages} page${stripped.pages === 1 ? "" : "s"}${stripped.skipped ? ` (${stripped.skipped} page${stripped.skipped === 1 ? "" : "s"} with inline images left as they are)` : ""}.` : "")
     + (stripped && stripped.kOps ? ` Neutral RGB set to black-only (DeviceGray): ${stripped.kOps} colour operator${stripped.kOps === 1 ? "" : "s"} — black type prints with black toner alone.` : "")
+    + (grayRep ? ` BLACK ONLY on the ${gsel === "both" ? "front and back" : gsel} variable pages: ${grayRep.jpeg + grayRep.pixels + grayRep.palette} picture${grayRep.jpeg + grayRep.pixels + grayRep.palette === 1 ? "" : "s"} converted to greyscale at ${grayRep.jpeg + grayRep.pixels + grayRep.palette === 1 ? "its" : "their"} own resolution`
+        + (grayRep.jpeg ? ` (${grayRep.jpeg} JPEG${grayRep.jpeg === 1 ? "" : "s"} with the colour channels removed and no recompression, ${(grayRep.before / 1048576).toFixed(1)} → ${(grayRep.after / 1048576).toFixed(1)} MB${grayRep.pixels ? `; ${grayRep.pixels} re-stored without loss` : ""}${grayRep.palette ? `; ${grayRep.palette} by palette` : ""})` : "")
+        + `, ${stripped ? stripped.gOps : 0} colour operator${stripped && stripped.gOps === 1 ? "" : "s"} set to grey — ${gsel === "both" ? "the variable content prints" : "that side's variable content prints"} with black toner alone; the master keeps its colour.${n < rc.pieces ? " (Preview: the previewed records only.)" : ""}` : "")
     + (ocHidden ? ` ${ocHidden} hidden layer${ocHidden === 1 ? "" : "s"} kept hidden.` : "")
     + (unusedMaster > 0 ? ` Master pages ${twoSided && !bdoc ? 3 : 2}–${mdoc.getPageCount()} are not used.` : "")
     + (n < rc.pieces ? (firstRun ? ` Preview: the first ${n} records merged.` : ` Preview: ${n} records merged — the ones on the previewed sheets (${d(recs.map(x => x + 1))}).`) : ""));
-  let rgb = { images: 0, ops: 0 }; try { rgb = rgbCensus(vdoc); } catch (e) { rgb = { images: 0, ops: 0, unknown: true }; }
-  return { bytes, pieces: n, total: rc.pieces, capped: n < rc.pieces, recs, twoSided, notes, fontsMissing, stripped, rgb, slug: `VDP ${rc.pieces} records${blend === PL.BlendMode.Multiply ? " multiply" : ""}` };
+  // What could not go grey is said, never left for the press to show.
+  if (grayRep) {
+    const gl = (stripped && stripped.gLeft) || {};
+    const left = [];
+    if (grayRep.left.length) left.push(`${grayRep.left.length} picture${grayRep.left.length === 1 ? "" : "s"} left in colour (${grayRep.left.slice(0, 3).join("; ")}${grayRep.left.length > 3 ? " …" : ""})`);
+    if (grayRep.shared || gl.shared) left.push(`${(grayRep.shared || 0) + (gl.shared || 0)} picture(s) or form(s) shared with a page that stays in colour`);
+    if (gl.shading) left.push(`${gl.shading} gradient${gl.shading === 1 ? "" : "s"} (shading)`);
+    if (gl.space) left.push(`${gl.space} use${gl.space === 1 ? "" : "s"} of a pattern, spot or Lab colour space`);
+    if (gl.inline) left.push(`${gl.inline} page${gl.inline === 1 ? "" : "s"} carrying an inline image`);
+    if (left.length) notes.push(`⚠ BLACK ONLY is incomplete — still in colour on the chosen variable pages: ${left.join("; ")}. Those will print with colour toner; use "Force greyscale print on pages" for a page that must be black only whatever it holds.`);
+  }
+  let rgb = { images: 0, ops: 0 };
+  try { rgb = grayPages.length ? rgbCensusPages(vdoc, [...usedPages.filter(pn => !grayPages.includes(pn)), ...grayDone]) : rgbCensus(vdoc); } catch (e) { rgb = { images: 0, ops: 0, unknown: true }; }
+  return { bytes, pieces: n, total: rc.pieces, capped: n < rc.pieces, recs, twoSided, notes, fontsMissing, stripped, rgb, gray: grayRep ? { side: gsel, ...grayRep, ops: stripped ? stripped.gOps : 0 } : null,
+           slug: `VDP ${rc.pieces} records${blend === PL.BlendMode.Multiply ? " multiply" : ""}${gsel ? ` K-only ${gsel}` : ""}` };
 }
 
 // ── Approval binding ─────────────────────────────────────────────
@@ -5738,7 +6176,7 @@ function imposedFilename(spec, layout) {
 }
 
 // Engine surface for headless tests / console debugging
-window.__ppsImpose = { parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, vdpPlanRecords, vdpLayoutHint, vdpSheetsPerSet, vdpModeOf, stripWhiteFills, uploadPdfToOrder, marksTrimCandidates, confirmCropMarks, detectMarksTrim };
+window.__ppsImpose = { parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, jpegLumaOnly, grayImagesOnPages, rgbCensusPages, vdpPlanRecords, vdpLayoutHint, vdpSheetsPerSet, vdpModeOf, stripWhiteFills, uploadPdfToOrder, marksTrimCandidates, confirmCropMarks, detectMarksTrim };
 
 // ═══════════════════════════════════════════════════════════════
 // UI
@@ -6977,6 +7415,7 @@ function App() {
   const [vdpBlend, setVdpBlend] = useState("multiply");
   const [vdpStripWhite, setVdpStripWhite] = useState(true);
   const [vdpLayout, setVdpLayout] = useState("gang");      // how the RECORDS go down: gang (Unique) · stack (Unique-Collate Cut) · each — the master repeats under all of them (1.71)
+  const [vdpGray, setVdpGray] = useState("none");          // black only on the variable pages: none · front · back · both (1.73)
   const [vdpKBlack, setVdpKBlack] = useState(true);        // neutral RGB in the variable pages → black toner only
   const [vdpBusy, setVdpBusy] = useState(false);
   const [cleanBusy, setCleanBusy] = useState(false);       // sanitize-only passthrough in flight
@@ -7084,7 +7523,7 @@ function App() {
     artScale: [artScale, setArtScale], creep: [creep, setCreep], spine: [spine, setSpine], pbPart: [pbPart, setPbPart], pbGutsOrder: [pbGutsOrder, setPbGutsOrder],
     artInset: [artInset, setArtInset], streakEps: [streakEps, setStreakEps], multiMode: [multiMode, setMultiMode],
     greyPagesTxt: [greyPagesTxt, setGreyPagesTxt], splitSpreads: [splitSpreads, setSplitSpreads], artFit: [artFit, setArtFit],
-    vdpAnchor: [vdpAnchor, setVdpAnchor], vdpDx: [vdpDx, setVdpDx], vdpDy: [vdpDy, setVdpDy], vdpRot: [vdpRot, setVdpRot], vdpScale: [vdpScale, setVdpScale], vdpBlend: [vdpBlend, setVdpBlend], vdpStripWhite: [vdpStripWhite, setVdpStripWhite], vdpKBlack: [vdpKBlack, setVdpKBlack], vdpLayout: [vdpLayout, setVdpLayout],
+    vdpAnchor: [vdpAnchor, setVdpAnchor], vdpDx: [vdpDx, setVdpDx], vdpDy: [vdpDy, setVdpDy], vdpRot: [vdpRot, setVdpRot], vdpScale: [vdpScale, setVdpScale], vdpBlend: [vdpBlend, setVdpBlend], vdpStripWhite: [vdpStripWhite, setVdpStripWhite], vdpKBlack: [vdpKBlack, setVdpKBlack], vdpLayout: [vdpLayout, setVdpLayout], vdpGray: [vdpGray, setVdpGray],
     stripOverprint: [stripOverprint, setStripOverprint], fixHairlines: [fixHairlines, setFixHairlines], flattenAnnots: [flattenAnnots, setFlattenAnnots],
     slipOn: [slipOn, setSlipOn], slipWhen: [slipWhen, setSlipWhen], slipSheets: [slipSheets, setSlipSheets], slipDesign: [slipDesign, setSlipDesign],
     slipEvery: [slipEvery, setSlipEvery], slipCount: [slipCount, setSlipCount], slipTail: [slipTail, setSlipTail],
@@ -7249,7 +7688,7 @@ function App() {
     forceRotated: isSaddle || isPB ? forceRotated : "auto",
     artRotate: isSaddle || isPB ? null : (artRotate === "auto" ? null : +artRotate),
     bleed: +bleedIn, multiMode: isBook ? null : (vdpOn && vdpArt ? (["gang", "stack", "each"].includes(vdpLayout) ? vdpLayout : "gang") : multiMode), addBleed, addBleedSmart, streakEps: +streakEps, artInset: +artInset || 0, artScale: +artScale || 100, creep: +creep || 0,
-    vdp: vdpOn && vdpArt && !isBook ? { front: vdpFront, back: vdpBack, anchor: vdpAnchor, dx: +vdpDx || 0, dy: +vdpDy || 0, rot: +vdpRot || 0, scale: +vdpScale || 100, blend: vdpBlend, stripWhite: vdpStripWhite, kBlack: vdpKBlack, pages: vdpArt.pageCount, name: vdpArt.name } : null,
+    vdp: vdpOn && vdpArt && !isBook ? { front: vdpFront, back: vdpBack, anchor: vdpAnchor, dx: +vdpDx || 0, dy: +vdpDy || 0, rot: +vdpRot || 0, scale: +vdpScale || 100, blend: vdpBlend, stripWhite: vdpStripWhite, kBlack: vdpKBlack, gray: vdpGray, pages: vdpArt.pageCount, name: vdpArt.name } : null,
     addBleedPages: Object.keys(addBleedPages).length ? addBleedPages : null,
     saddleColGaps: gapCols, saddleRowGaps: gapRows, saddleFillSheet: gapFill,
     colGaps: gapCols, rowGaps: gapRows, fillSheet: gapFill,
@@ -7277,7 +7716,7 @@ function App() {
   }), [calc, trimLong, trimShort, allowMissingFonts, sides, qty, sheetFlip, backRotate, jobName, orderRef, itemRef, marks, foldMarks, slugOn, allowBestFit,
        sheetSel, sheetLong, sheetShort, sheetMargin, sheetPortrait,
        efficient, gutterMode, offsetMode, offsetRight, offsetBottom, pattern, manualPattern, forceRotated, artRotate, bleedIn, multiMode, addBleed, addBleedSmart, streakEps, artInset, artScale, creep, addBleedPages,
-       gapCols, gapRows, gapFill, isSaddle, isBook, gridOn, gridAcross, gridDown, gridSheet, repOn, repN, sigOrder, spine, isPB, pbPart, pbGutsOrder, pbGrids, greyPagesTxt, pageSeqTxt, sheetSeqTxt, splitSpreads, artFit, stripOverprint, fixHairlines, flattenAnnots, rasterPagesTxt, heal, healSummary, slipOn, slipWhen, slipSheets, slipDesign, slipCustom, slipEvery, slipCount, slipTail, blankMode, blankList, blankEvery, blankCount, blankTail, blankPadTo, blankPadWhere, vdpOn, vdpArt, vdpFront, vdpBack, vdpAnchor, vdpDx, vdpDy, vdpRot, vdpScale, vdpBlend, vdpStripWhite, vdpKBlack, vdpLayout]);
+       gapCols, gapRows, gapFill, isSaddle, isBook, gridOn, gridAcross, gridDown, gridSheet, repOn, repN, sigOrder, spine, isPB, pbPart, pbGutsOrder, pbGrids, greyPagesTxt, pageSeqTxt, sheetSeqTxt, splitSpreads, artFit, stripOverprint, fixHairlines, flattenAnnots, rasterPagesTxt, heal, healSummary, slipOn, slipWhen, slipSheets, slipDesign, slipCustom, slipEvery, slipCount, slipTail, blankMode, blankList, blankEvery, blankCount, blankTail, blankPadTo, blankPadWhere, vdpOn, vdpArt, vdpFront, vdpBack, vdpAnchor, vdpDx, vdpDy, vdpRot, vdpScale, vdpBlend, vdpStripWhite, vdpKBlack, vdpLayout, vdpGray]);
   const debSpec = useDebounced(spec, 450);
 
   // Live layout (no artwork needed) — schematic + parity badge
@@ -7761,7 +8200,7 @@ function App() {
   const vdpCount = vdpOn && vdpArt && !isBook ? vdpRecordCount(vdpFront, vdpBack, vdpArt.pageCount) : null;
   const sheetSummary = lay ? (lay.booklet
     ? `${lay.sheet.label} · spreads ${lay.across} × ${lay.down}${lay.rotated ? " (rot)" : ""} = ${lay.booklet.spreadsPerSide}/side · gutter ${lay.gutter}″`
-    : `${lay.sheet.label} · grid ${lay.across} × ${lay.down}${lay.rotated ? " (rot)" : ""} = ${lay.imp}-up · gutter ${lay.gutter}″${vdpCount && !vdpCount.errors.length ? ` · ${vdpSheetsPerSet(vdpLayout, vdpCount.pieces, lay.imp)} sheets per set of ${vdpCount.pieces} records${vdpLayout === "stack" ? " · cut & stack" : vdpLayout === "each" ? " · one sheet each" : ""}${spec.qty > 1 ? (vdpLayout === "each" ? ` × ${Math.ceil(spec.qty / lay.imp)} for ${spec.qty} of each = ${vdpCount.pieces * Math.ceil(spec.qty / lay.imp)}` : ` × ${spec.qty} sets = ${vdpSheetsPerSet(vdpLayout, vdpCount.pieces, lay.imp) * spec.qty}`) : ""}` : spec.qty > 0 ? ` · ${Math.ceil(spec.qty / lay.imp)} sheets` : ""}`) : "";
+    : `${lay.sheet.label} · grid ${lay.across} × ${lay.down}${lay.rotated ? " (rot)" : ""} = ${lay.imp}-up · gutter ${lay.gutter}″${vdpCount && !vdpCount.errors.length ? ` · ${vdpSheetsPerSet(vdpLayout, vdpCount.pieces, lay.imp)} sheet${vdpSheetsPerSet(vdpLayout, vdpCount.pieces, lay.imp) === 1 ? "" : "s"} per set of ${vdpCount.pieces} records${vdpLayout === "stack" ? " · cut & stack" : vdpLayout === "each" ? " · one sheet each" : ""}${spec.qty > 1 ? (vdpLayout === "each" ? ` × ${Math.ceil(spec.qty / lay.imp)} for ${spec.qty} of each = ${vdpCount.pieces * Math.ceil(spec.qty / lay.imp)}` : ` × ${spec.qty} sets = ${vdpSheetsPerSet(vdpLayout, vdpCount.pieces, lay.imp) * spec.qty}`) : ""}` : spec.qty > 0 ? ` · ${Math.ceil(spec.qty / lay.imp)} sheets` : ""}`) : "";
   const showProduct = isPB || !isSaddle;
   const fitCount = 2;
 
@@ -7835,7 +8274,7 @@ function App() {
   const SUM = {
     job: `${calcLabel} · ${trimLong}×${trimShort}″ · qty ${qty}${jobName ? ` · ${jobName}` : ""}${orderRef ? ` · #${orderRef}` : ""}`,
     artwork: art ? `${art.name} · ${art.pageCount} p${backArt ? ` + back ${backArt.name}` : ""}${gangFiles.length >= 2 ? ` · gang ×${gangFiles.length}` : ""} · ${artFit}${healSummary ? " · retouched" : ""}` : "no file yet — drop one in the job strip",
-    vdp: vdpOn ? (vdpArt ? `${vdpArt.name} · ${vdpCount && !vdpCount.errors.length ? vdpCount.pieces + " records" : "check the page rules"} · ${vdpLayout === "stack" ? "collate cut" : vdpLayout === "each" ? "one sheet each" : "unique"} · ${vdpBlend} · ${vdpAnchor}${+vdpRot ? ` · ${vdpRot}°` : ""}` : "on — drop the variable data file") : "off",
+    vdp: vdpOn ? (vdpArt ? `${vdpArt.name} · ${vdpCount && !vdpCount.errors.length ? vdpCount.pieces + " records" : "check the page rules"} · ${vdpLayout === "stack" ? "collate cut" : vdpLayout === "each" ? "one sheet each" : "unique"}${vdpGray !== "none" ? ` · black only ${vdpGray}` : ""} · ${vdpBlend} · ${vdpAnchor}${+vdpRot ? ` · ${vdpRot}°` : ""}` : "on — drop the variable data file") : "off",
     sheet: `${sheetSel === "auto" ? "auto (13×19, then 13×27.5)" : sheetSel === "custom" ? `${sheetLong}×${sheetShort}″ custom` : sheetSel}${sheetPortrait ? " · portrait" : ""} · margin ${sheetMargin === "" ? SHEET_MARGIN : sheetMargin}″`,
     layout: `${(gapCols || gapRows) ? "per-gap gutters" : "uniform gutters"}${gapFill ? " · fill full sheet" : ""}${efficient ? " · efficient 13×27.5" : ""}${isPB ? ` · per half (${pbGridPart})` : ""}`,
     book: isPB ? `${pbPart === "both" ? "cover + guts" : pbPart} · spine ${spine}″ · leaves ${pbGutsOrder}` : `signatures ${sigOrder === "repeat" ? "step and repeat" : sigOrder === "gang" ? "ganged" : "cut & stack"}${repOn ? ` ×${repN}` : ""}${+creep ? ` · creep ${creep}″` : ""}`,
@@ -8138,6 +8577,13 @@ function App() {
                 </Field>
                 <Check checked={vdpStripWhite} onChange={setVdpStripWhite} dataAttr="data-vdp-strip" label="Remove white fills from the variable pages"
                        hint="deletes the page-background rectangle a browser or Word print puts under its text, and any other pure-white fill, before the overlay. Required for Normal blend and for FreeForm; harmless under Multiply." />
+                <Field label="Black only — print the variable pages without colour">
+                  <Seg value={vdpGray} onChange={setVdpGray} dataAttr="data-vdp-gray"
+                       options={[{ v: "none", l: "Off" }, { v: "front", l: "Front" }, { v: "back", l: "Back" }, { v: "both", l: "Front and back" }]} />
+                  <div className="imp-hint" data-vdp-gray-hint>{vdpGray === "none"
+                    ? "Colour in the variable pages prints in colour. Pick a side to print its variable content — scans, pictures, coloured type — with black toner only."
+                    : `Everything the variable file puts on the ${vdpGray === "both" ? "front and back" : vdpGray} is converted to greyscale: pictures at their own resolution (a JPEG loses its colour channels without being recompressed), coloured type and rules to grey. The master keeps its colour.`}</div>
+                </Field>
                 <Check checked={vdpKBlack} onChange={setVdpKBlack} dataAttr="data-vdp-kblack" label="Black and grey in the variable pages print with black toner only"
                        hint="a browser or Word export sets its type in RGB black, which a RIP separates into four colours — small address type then shows colour fringes. Neutral RGB (R = G = B) becomes pure K. Images are not touched." />
                 {vdpArt && (
@@ -8617,10 +9063,11 @@ function App() {
               </Field>
             </div>
             <Field label="Force greyscale print on pages">
-              <input type="text" value={greyPagesTxt} onChange={e => setGreyPagesTxt(e.target.value)} placeholder="e.g. 3, 5-8  (source page numbers)" />
+              <PagePick value={greyPagesTxt} onChange={setGreyPagesTxt} total={art ? art.pageCount : 0} name="grey-pages" none="None" noneValue="" placeholder="3, 5-8  (source page numbers)" />
               <div style={{ fontSize: 11, color: "var(--bp-faint)", marginTop: 3 }}>
-                Listed pages of the artwork are rasterised at 300 DPI and re-embedded as DeviceGray, so they separate to the K plate only.
+                Chosen pages of the artwork are rasterised at 300 DPI and re-embedded as DeviceGray, so they separate to the K plate only.
                 Those pages are no longer vector. {art ? `File has ${art.pageCount} page${art.pageCount === 1 ? "" : "s"}.` : ""}
+                {vdpOn && vdpArt ? " With variable data on, this greys the merged page — master included. To grey only the variable pages and keep their pictures at full sharpness, use Black only in the Variable data section." : ""}
               </div>
             </Field>
             <Field label="Page sequence — source pages (duplicate, repeat, reorder, blanks)">

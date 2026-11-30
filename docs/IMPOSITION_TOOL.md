@@ -743,6 +743,76 @@ download the imposed PDF. Useful for testing and one-off jobs.
     prints 13×19″", viewport taller than wide. Harness: `cases_port.json`,
     `ui_port.mjs`.
 
+  ### Black only on the variable pages (1.73)
+
+  Owner: "is it possible to force greyscale in the form of 100% K on certain pages — in
+  this case evens?" then "rollout the small new feature." The existing **Force greyscale
+  print on pages** could not serve the job: it took typed numbers only, and with variable
+  data on it rasterises the *merged* page — master included — at 300 DPI, one full-page
+  picture per record.
+
+  **Variable data › Black only** (`spec.vdp.gray` = `none · front · back · both`, Seg
+  `data-vdp-gray`, state `vdpGray`, in `SETUP_FIELDS`) converts the variable page's own
+  content instead, before the merge, so the master under it keeps its colour:
+
+  - **Pictures** (`grayImagesOnPages()` → `grayImageObject()`, in place, same object):
+    - a baseline / extended-sequential 8-bit Y Cb Cr **JPEG is not recompressed** —
+      `jpegLumaOnly()` Huffman-decodes the interleaved scan, keeps the Y coefficients
+      and writes them back as a one-component baseline JPEG (the source's own
+      quantisation table, Annex K Huffman tables, restart intervals handled). The
+      result decodes to exactly the source's Y channel; `/ColorSpace /DeviceGray`;
+    - a JPEG it cannot lift exactly (progressive, arithmetic, RGB-coded, truncated)
+      is decoded by the browser and stored lossless as 8-bit DeviceGray at the same
+      pixel size; Flate / uncompressed 8-bit RGB (PNG predictors undone) likewise;
+    - an Indexed picture over RGB keeps its pixels — only the palette goes grey;
+    - already-grey, stencil, CCITT and JBIG2 pictures are left as they are;
+    - CMYK, 16-bit, colour-key-masked or `/Decode`-remapped pictures are **left in
+      colour and named**; a picture a colour page also draws is left and counted as
+      shared (colour pages are settled first, so nothing is greyed behind their back).
+  - **Colour operators** (`stripWhiteFills(…, {grayPages})`): `rg/RG` and `k/K` → `g/G`
+    with luma 0.299 / 0.587 / 0.114 (CMYK: `1 − min(1, luma(c,m,y) + k)`); `cs/CS` naming
+    an RGB or CMYK space (by name or through the resources — ICCBased N = 3 / 4, CalRGB)
+    → `/DeviceGray cs`; the `sc/scn` that follows → `g`. Forms the page draws are
+    rewritten with it. Pattern / spot / Lab spaces, shadings and pages with inline
+    images are left and counted.
+  - Whatever could not go grey is reported as `⚠ BLACK ONLY is incomplete — …`; the
+    success note counts pictures by path and the megabytes before / after.
+  - A preview converts only the pictures of the records it shows; the full run converts
+    them all (663 scans: 13 s). `rgbCensusPages()` gives the source census for the pages
+    that stay in colour plus what is left on the converted ones, so the "source carries
+    RGB" note falls to what really remains.
+  - Slug `… K-only back`; `res.vdp.gray`; the collapsed section summary says
+    `black only back`.
+
+  "100 % K" here means **black toner only** — greyscale values on the black channel —
+  not solid black. DeviceGray is what a RIP sends to K alone; a Fiery colour setting that
+  re-separates grey to four colours would undo that at the press, and is not something a
+  PDF can forbid.
+
+  **Force greyscale print on pages** is now a dropdown too (`PagePick`, shared with the
+  variable page rules: `select[data-grey-pages]` None · All · Odd · Even · Custom pages…);
+  `all / odd / even` are resolved against the file inside `forceGreyPagesBytes()`. Its
+  hint points at Black only when variable data is on.
+
+  **Verified.** `ui_jpg173.mjs` (19): 4:2:0 / 4:2:2 / 4:4:4, odd sizes, a 7 × 5 picture,
+  quality 100, optimised tables, restart markers, and four of the owner's real scans —
+  every sample of the lifted JPEG equals the source's Y channel as libjpeg decodes it
+  (0 differing of 2.17 M per scan); progressive, CMYK, one-component and truncated
+  files are handed back. `ui_gray173.mjs` (41): a neutral master with a variable file
+  carrying baseline and progressive JPEGs, PNGs, red / blue / CMYK type and rules —
+  backs rendered at 100 DPI show **0** coloured pixels with Back, fronts unchanged;
+  Front and Both likewise; brightness of each picture within 0.3 levels of its colour
+  original; text still extractable in every cell; a coloured master keeps its colour;
+  hand-built Flate / predictor / raw / Indexed / CMYK / 16-bit / shared pictures and
+  every colour-operator form. `audit_gray.py` over the real 663-record run (Collate Cut
+  + Black only back, 115 s, 138 MB): every back picture DeviceGray at 1240 × 1754,
+  **equal sample for sample to its own record's scan** (so also the right scan behind
+  the right address), each once; no coloured pixel on any of the 332 backs; fronts keep
+  the master's colour. `reg171.mjs`: everything without Black only identical to 1.72.
+
+  **Rule: to take the colour out of one of two merged files, convert that file's own
+  objects before the merge — never rasterise the page they share.**
+
   ### Variable page rules are dropdowns (1.72)
 
   Owner: "switch the variable pages front back pattern into a dropdown rather than typing
