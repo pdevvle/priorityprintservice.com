@@ -743,6 +743,20 @@ download the imposed PDF. Useful for testing and one-off jobs.
     prints 13×19″", viewport taller than wide. Harness: `cases_port.json`,
     `ui_port.mjs`.
 
+  ### Variable page rules are dropdowns (1.72)
+
+  Owner: "switch the variable pages front back pattern into a dropdown rather than typing
+  'all odd even'." The two boxes in the Variable data section ("Variable pages onto the
+  FRONT / BACK") are now selects — `All pages · Odd pages · Even pages · Custom pages…`,
+  the back also `None` — rendered by `VdpPagePick`. Only "Custom pages…" shows a text box
+  (prefilled `1-<page count>`, same sequence grammar as before: `1-50`, `3, 7, 9`, `5x2`).
+  The stored value is still the one string `vdpPageList()` reads, so setups, the spec and
+  the engine are unchanged. The custom box stays open while it is being edited (clearing
+  it to retype does not close it); a rule set from outside — the file drop, a saved
+  setup — closes it. Selectors: `select[data-vdp-front]` / `select[data-vdp-back]` (value
+  = the rule), `[data-vdp-front-custom]` / `[data-vdp-back-custom]`. Harness: `ui_vdp.mjs`
+  (24).
+
   ### The master repeats; the records take their own layout style (1.71)
 
   Owner: "layout style is not available in the variable's art tab. So if I want step and

@@ -293,7 +293,7 @@
 </style>
 </head>
 <body>
-<div class="imp-build">BUILD 2026-11-30 18:00 UTC · IMPOSE-V1.71</div>
+<div class="imp-build">BUILD 2026-11-30 22:00 UTC · IMPOSE-V1.72</div>
 <div id="pps-impose-root"></div>
 <script type="text/babel">
 // PRIORITY PRINT SERVICE — Auto-Imposition Tool v1
@@ -5363,6 +5363,34 @@ function stripWhiteFills(doc, pageNos, opts) {
 }
 // How the RECORDS go onto the sheet (1.71). The master repeats under every
 // record whatever this says; "repeat" is not a record style, so it reads gang.
+// Which variable pages go on a side (1.72): a dropdown for all / odd / even
+// (/ none on the back); "Custom pages…" opens the box for a typed run
+// ("1-50", "3, 7, 9") — the same grammar as before, the value is still the
+// one string vdpPageList() reads, so setups and the engine are untouched.
+function VdpPagePick({ value, onChange, side, total }) {
+  const back = side === "back";
+  const v = String(value == null ? "" : value).trim().toLowerCase();
+  const named = v === "all" || v === "odd" || v === "even" ? v : back && (v === "none" || v === "") ? "none" : null;
+  // Custom stays open while its box is being edited (clearing it to retype
+  // must not close it); a rule set from outside — the drop, a setup — closes it.
+  const [open, setOpen] = useState(false);
+  const typed = useRef(false);
+  useEffect(() => { if (!typed.current && named) setOpen(false); typed.current = false; }, [value]);
+  const key = open || !named ? "custom" : named;
+  const pick = k => { setOpen(k === "custom"); onChange(k === "custom" ? (total ? `1-${total}` : "1-") : k); };
+  const attr = back ? { "data-vdp-back": key } : { "data-vdp-front": key };
+  const cattr = back ? { "data-vdp-back-custom": "" } : { "data-vdp-front-custom": "" };
+  return (<div>
+    <select value={key} onChange={e => pick(e.target.value)} {...attr}>
+      {back && <option value="none">None — nothing variable on the back</option>}
+      <option value="all">All pages</option>
+      <option value="odd">Odd pages — 1, 3, 5 …</option>
+      <option value="even">Even pages — 2, 4, 6 …</option>
+      <option value="custom">Custom pages…</option>
+    </select>
+    {key === "custom" && <input type="text" value={value} {...cattr} onChange={e => { typed.current = true; onChange(e.target.value); }} placeholder="1-50 · 3, 7, 9 · 5x2" style={{ marginTop: 6 }} />}
+  </div>);
+}
 const VDP_STYLES = [
   { v: "gang", l: "Unique" },
   { v: "stack", l: "Unique-Collate Cut" },
@@ -8066,10 +8094,10 @@ function App() {
                 {vdpArt && vdpArt.threats && vdpArt.threats.length > 0 && <div style={{ color: "var(--magenta)", fontSize: 12, marginTop: 6 }}>⚠ Variable file active content: {vdpArt.threats.join(" · ")} — stripped from the output.</div>}
                 <div className="imp-row" style={{ marginTop: 10 }}>
                   <Field label="Variable pages onto the FRONT" style={{ flex: 1, minWidth: 140 }}>
-                    <input type="text" value={vdpFront} data-vdp-front onChange={e => setVdpFront(e.target.value)} placeholder="all · odd · even · 1-50" />
+                    <VdpPagePick value={vdpFront} onChange={setVdpFront} side="front" total={vdpArt ? vdpArt.pageCount : 0} />
                   </Field>
                   <Field label="Variable pages onto the BACK" style={{ flex: 1, minWidth: 140 }}>
-                    <input type="text" value={vdpBack} data-vdp-back onChange={e => setVdpBack(e.target.value)} placeholder="none · even · odd" />
+                    <VdpPagePick value={vdpBack} onChange={setVdpBack} side="back" total={vdpArt ? vdpArt.pageCount : 0} />
                   </Field>
                 </div>
                 {vdpArt && (vdpCount.errors.length
