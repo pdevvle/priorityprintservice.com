@@ -86,6 +86,10 @@ add_action( 'wp_ajax_pps_impose_app', function() {
         // with the real reason instead of the "Unauthorized" a truncated POST
         // produces (the nonce is lost with the rest of the body).
         'maxUpload'     => (int) wp_max_upload_size(),
+        // 1.70: anything larger goes up in pieces (pps_impose_upload_begin / _chunk).
+        'chunkUpload'   => true,
+        'chunkBytes'    => pps_impose_chunk_size(),
+        'maxBytes'      => PPS_IMPOSE_MAX_BYTES,
     ), JSON_HEX_TAG );
     $inject = '<script>window.PPS_IMPOSE_CFG = ' . $cfg . ';</script>';
     $html   = str_replace( '</head>', $inject . "\n</head>", $html );
@@ -658,9 +662,10 @@ add_action( 'wp_ajax_pps_impose_download', function() {
     }
 
     // Stream to a temp file instead of buffering the whole PDF in memory.
+    if ( function_exists( 'set_time_limit' ) ) @set_time_limit( 900 );
     $resp = wp_remote_get( 'https://www.googleapis.com/drive/v3/files/' . rawurlencode( $file_id ) . '?alt=media', array(
         'headers'  => array( 'Authorization' => 'Bearer ' . $token ),
-        'timeout'  => 120,
+        'timeout'  => 900,   // 1.70: a 500 MB artwork file does not arrive in two minutes
         'stream'   => true,
         'filename' => wp_tempnam( 'pps-impose-art' ),
     ) );
@@ -685,6 +690,211 @@ add_action( 'wp_ajax_pps_impose_download', function() {
 // ═══════════════════════════════════════════════════════════════
 // UPLOAD — file the imposed PDF back into the order's Drive folder
 // ═══════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════
+// CHUNKED UPLOAD (tool 1.70) — files past PHP's upload limit, up to 2 GB
+// ═══════════════════════════════════════════════════════════════
+// Owner, 2026-11-30: "raise the upload cap, some files are 500mb." A 663-record
+// variable-data job imposes to 150 MB; the single form POST below cannot carry
+// that — upload_max_filesize / post_max_size, the web server's body limit and
+// any proxy in front all cut it, and pps_gdrive_upload_file() then reads the
+// whole file into memory for one PUT with a 120 s timeout. No setting fixes
+// all four, so large files do not go that way at all:
+//
+//   begin  — the server opens a Drive RESUMABLE session for the named file
+//            (the OAuth token never leaves the server) and keeps its URL in a
+//            transient under a random upload id.
+//   chunk  — the tool posts the file in pieces (8 MB, a multiple of Drive's
+//            256 KiB rule; smaller when PHP's own limit is under 9 MB); each
+//            piece is relayed straight to the session with a Content-Range.
+//            Nothing is written to disk and no request carries more than one
+//            piece. Drive answers 308 with the bytes it holds — that number,
+//            not the tool's, is the next offset, so a lost or repeated piece
+//            resynchronises instead of corrupting the file. The last piece
+//            returns the file id; the order note and listing refresh follow.
+//
+// Both hosts (this screen and the Missive panel) authorise the call their own
+// way and then use these functions, so the rules cannot drift apart.
+if ( ! defined( 'PPS_IMPOSE_CHUNK_BYTES' ) ) define( 'PPS_IMPOSE_CHUNK_BYTES', 8 * 1024 * 1024 );
+if ( ! defined( 'PPS_IMPOSE_MAX_BYTES' ) )   define( 'PPS_IMPOSE_MAX_BYTES', 2 * 1024 * 1024 * 1024 );
+
+/** Piece size the tool must use: 8 MB, or the largest 256 KiB multiple PHP will accept. */
+function pps_impose_chunk_size() {
+    $c   = PPS_IMPOSE_CHUNK_BYTES;
+    $max = function_exists( 'wp_max_upload_size' ) ? (int) wp_max_upload_size() : 0;
+    if ( $max > 0 && $max < $c + 1048576 ) {
+        $c = max( 262144, (int) ( floor( ( $max - 524288 ) / 262144 ) * 262144 ) );
+    }
+    return $c;
+}
+
+function pps_impose_upload_name_ok( $filename ) {
+    return (bool) ( $filename && preg_match( '/^(IMPOSED|CLEAN|RETOUCHED)_.*\.pdf$/', $filename ) );
+}
+
+/** The order note for a filed output — one wording for the single POST and the chunked path. */
+function pps_impose_upload_note( $filename, $via = '' ) {
+    $what = stripos( $filename, 'RETOUCHED_' ) === 0 ? 'Retouched (spot-healed, rasterised) source filed to Drive — not the file the customer approved'
+          : ( stripos( $filename, 'CLEAN_' ) === 0 ? 'Sanitized (CLEAN) copy filed to Drive' : 'Imposed press-ready PDF filed to Drive' );
+    return $what . ( $via !== '' ? ' ' . $via : '' ) . ': ' . $filename;
+}
+
+/** How many bytes the Drive session holds, from a 308's Range header ("bytes=0-N"). */
+function pps_impose_range_next( $resp ) {
+    $range = (string) wp_remote_retrieve_header( $resp, 'range' );
+    return preg_match( '/-(\d+)$/', $range, $m ) ? ( (int) $m[1] + 1 ) : 0;
+}
+
+/**
+ * Open a resumable Drive session for $filename in the order's folder.
+ * @return array|WP_Error  { upload_id, chunk, size }
+ */
+function pps_impose_chunk_begin( $order, $folder_id, $filename, $size, $owner, $via = '' ) {
+    if ( ! pps_impose_upload_name_ok( $filename ) ) return new WP_Error( 'name', 'Filename must be IMPOSED_*.pdf, CLEAN_*.pdf or RETOUCHED_*.pdf' );
+    $size = (int) $size;
+    if ( $size < 5 ) return new WP_Error( 'size', 'The file is empty.' );
+    if ( $size > PPS_IMPOSE_MAX_BYTES ) return new WP_Error( 'size', 'The file is ' . size_format( $size ) . ' — over the ' . size_format( PPS_IMPOSE_MAX_BYTES ) . ' limit for filing from the tool. Download it and add it to the Drive folder by hand.' );
+    $token = function_exists( 'pps_gdrive_get_access_token' ) ? pps_gdrive_get_access_token() : false;
+    if ( ! $token ) return new WP_Error( 'drive', 'Google Drive not connected — reconnect under PPS Calculators → Google Drive' );
+    $init = wp_remote_post( 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', array(
+        'timeout' => 30,
+        'headers' => array(
+            'Authorization'           => 'Bearer ' . $token,
+            'Content-Type'            => 'application/json; charset=UTF-8',
+            'X-Upload-Content-Type'   => 'application/pdf',
+            'X-Upload-Content-Length' => $size,
+        ),
+        'body' => wp_json_encode( array( 'name' => $filename, 'parents' => array( $folder_id ) ) ),
+    ) );
+    if ( is_wp_error( $init ) ) return new WP_Error( 'drive', 'Drive did not open an upload session: ' . $init->get_error_message() );
+    $url  = (string) wp_remote_retrieve_header( $init, 'location' );
+    $code = (int) wp_remote_retrieve_response_code( $init );
+    if ( $code !== 200 || $url === '' ) return new WP_Error( 'drive', 'Drive did not open an upload session (HTTP ' . $code . ').' );
+    $id = bin2hex( random_bytes( 16 ) );
+    set_transient( 'pps_impose_up_' . $id, array(
+        'url' => $url, 'order_id' => (int) $order->get_id(), 'folder_id' => (string) $folder_id, 'filename' => $filename,
+        'size' => $size, 'next' => 0, 'owner' => (string) $owner, 'via' => (string) $via,
+    ), 12 * HOUR_IN_SECONDS );
+    return array( 'upload_id' => $id, 'chunk' => pps_impose_chunk_size(), 'size' => $size );
+}
+
+/** Ask the session how much it holds; returns the next offset, true when complete, or WP_Error. */
+function pps_impose_chunk_probe( $st ) {
+    $resp = wp_remote_request( $st['url'], array(
+        'method' => 'PUT', 'timeout' => 30, 'redirection' => 0,
+        'headers' => array( 'Content-Length' => 0, 'Content-Range' => 'bytes */' . (int) $st['size'] ),
+    ) );
+    if ( is_wp_error( $resp ) ) return $resp;
+    $code = (int) wp_remote_retrieve_response_code( $resp );
+    if ( $code === 308 ) return pps_impose_range_next( $resp );
+    if ( $code === 200 || $code === 201 ) return $resp;
+    return new WP_Error( 'drive', 'Drive upload session answered HTTP ' . $code . '.' );
+}
+
+/** The file is whole on Drive: note the order, refresh its listing, forget the session. */
+function pps_impose_chunk_done( $upload_id, $st, $resp ) {
+    $body    = json_decode( (string) wp_remote_retrieve_body( $resp ), true );
+    $file_id = is_array( $body ) ? (string) ( $body['id'] ?? '' ) : '';
+    delete_transient( 'pps_impose_up_' . $upload_id );
+    if ( $file_id === '' ) return new WP_Error( 'drive', 'Drive accepted the upload but returned no file id — check the order folder before sending it again.' );
+    delete_transient( 'pps_impose_ls_' . md5( $st['folder_id'] ) );
+    $order = function_exists( 'wc_get_order' ) ? wc_get_order( (int) $st['order_id'] ) : false;
+    if ( $order ) $order->add_order_note( pps_impose_upload_note( $st['filename'], $st['via'] ) . ' (' . size_format( (int) $st['size'] ) . ')' );
+    return array( 'done' => true, 'file_id' => $file_id, 'next' => (int) $st['size'],
+                  'url' => 'https://drive.google.com/file/d/' . rawurlencode( $file_id ) . '/view' );
+}
+
+/**
+ * Relay one piece. $data is the piece's bytes, $offset where the tool believes it starts.
+ * @return array|WP_Error  { next } or { done, file_id, url }; a WP_Error may carry
+ *                         array( 'next' => n ) so the tool can resynchronise, or
+ *                         array( 'fatal' => true ) when starting again is the only way on.
+ */
+function pps_impose_chunk_put( $upload_id, $offset, $data, $owner, $order_id ) {
+    if ( ! preg_match( '/^[0-9a-f]{32}$/', (string) $upload_id ) ) return new WP_Error( 'id', 'Bad upload id.', array( 'fatal' => true ) );
+    $key = 'pps_impose_up_' . $upload_id;
+    $st  = get_transient( $key );
+    if ( ! is_array( $st ) ) return new WP_Error( 'gone', 'This upload session has ended — send the file again.', array( 'fatal' => true ) );
+    if ( (string) $st['owner'] !== (string) $owner || (int) $st['order_id'] !== (int) $order_id ) return new WP_Error( 'owner', 'This upload belongs to another session.', array( 'fatal' => true ) );
+    $offset = (int) $offset; $len = strlen( $data ); $size = (int) $st['size'];
+    if ( $offset !== (int) $st['next'] ) return new WP_Error( 'offset', 'Out of step — resuming from byte ' . (int) $st['next'] . '.', array( 'next' => (int) $st['next'] ) );
+    if ( $len < 1 || $offset + $len > $size ) return new WP_Error( 'len', 'The piece does not fit the declared file size.', array( 'fatal' => true ) );
+    $last = ( $offset + $len === $size );
+    if ( ! $last && $len % 262144 !== 0 ) return new WP_Error( 'len', 'A piece must be a multiple of 256 KiB (Drive\'s rule).', array( 'fatal' => true ) );
+    if ( $offset === 0 && strpos( $data, '%PDF' ) !== 0 ) { delete_transient( $key ); return new WP_Error( 'pdf', 'Upload is not a PDF', array( 'fatal' => true ) ); }
+
+    $resp = wp_remote_request( $st['url'], array(
+        'method' => 'PUT', 'timeout' => 180, 'redirection' => 0,
+        'headers' => array(
+            'Content-Length' => $len,
+            'Content-Type'   => 'application/pdf',
+            'Content-Range'  => 'bytes ' . $offset . '-' . ( $offset + $len - 1 ) . '/' . $size,
+        ),
+        'body' => $data,
+    ) );
+    $code = is_wp_error( $resp ) ? 0 : (int) wp_remote_retrieve_response_code( $resp );
+    if ( $code === 200 || $code === 201 ) return pps_impose_chunk_done( $upload_id, $st, $resp );
+    if ( $code === 308 ) {
+        $st['next'] = pps_impose_range_next( $resp );
+        set_transient( $key, $st, 12 * HOUR_IN_SECONDS );
+        return array( 'next' => (int) $st['next'] );
+    }
+    if ( $code === 404 || $code === 410 ) {
+        delete_transient( $key );
+        return new WP_Error( 'gone', 'Drive ended the upload session (HTTP ' . $code . ') — send the file again.', array( 'fatal' => true ) );
+    }
+    // A timeout or a 5xx says nothing about what Drive kept: ask it, and hand
+    // the tool the real offset so the next piece starts in the right place.
+    $why   = is_wp_error( $resp ) ? $resp->get_error_message() : ( 'HTTP ' . $code );
+    $probe = pps_impose_chunk_probe( $st );
+    if ( is_array( $probe ) ) return pps_impose_chunk_done( $upload_id, $st, $probe );
+    if ( is_int( $probe ) ) {
+        $st['next'] = $probe; set_transient( $key, $st, 12 * HOUR_IN_SECONDS );
+        return new WP_Error( 'retry', 'Drive did not take that piece (' . $why . ') — retrying from byte ' . $probe . '.', array( 'next' => $probe ) );
+    }
+    return new WP_Error( 'retry', 'Drive did not take that piece (' . $why . ') — retrying.', array( 'next' => (int) $st['next'] ) );
+}
+
+/** The uploaded piece of a chunk request, or WP_Error naming PHP's reason. */
+function pps_impose_chunk_bytes() {
+    if ( ! empty( $_FILES['file']['error'] ) ) return new WP_Error( 'php', 'The piece was rejected by PHP (upload error ' . (int) $_FILES['file']['error'] . ', limit ' . size_format( wp_max_upload_size() ) . ').', array( 'fatal' => true ) );
+    if ( empty( $_FILES['file'] ) || ! is_uploaded_file( $_FILES['file']['tmp_name'] ) ) return new WP_Error( 'php', 'No piece received (post_max_size ' . ini_get( 'post_max_size' ) . ').' );
+    $data = file_get_contents( $_FILES['file']['tmp_name'] );
+    return $data === false ? new WP_Error( 'php', 'The server could not read the uploaded piece.' ) : $data;
+}
+
+/** JSON out for a chunk-path result (success, or the error with its next / fatal data). */
+function pps_impose_chunk_send( $r ) {
+    if ( is_wp_error( $r ) ) {
+        $d = $r->get_error_data();
+        wp_send_json_error( array_merge( array( 'message' => $r->get_error_message() ), is_array( $d ) ? $d : array() ) );
+    }
+    wp_send_json_success( $r );
+}
+
+add_action( 'wp_ajax_pps_impose_upload_begin', function() {
+    if ( ! current_user_can( 'manage_options' ) || ! check_ajax_referer( PPS_IMPOSE_NONCE, 'nonce', false ) ) {
+        wp_send_json_error( array( 'message' => 'Unauthorized' ), 403 );
+    }
+    $order_id = intval( $_POST['order_id'] ?? 0 );
+    $order    = $order_id ? wc_get_order( $order_id ) : false;
+    if ( ! $order ) wp_send_json_error( array( 'message' => 'Order not found' ) );
+    $folder_id = $order->get_meta( '_pps_gdrive_folder_id' );
+    if ( ! $folder_id ) wp_send_json_error( array( 'message' => 'Order has no Drive folder' ) );
+    pps_impose_chunk_send( pps_impose_chunk_begin( $order, $folder_id, sanitize_file_name( $_POST['filename'] ?? '' ),
+        (int) ( $_POST['size'] ?? 0 ), 'user:' . get_current_user_id() ) );
+});
+
+add_action( 'wp_ajax_pps_impose_upload_chunk', function() {
+    if ( ! current_user_can( 'manage_options' ) || ! check_ajax_referer( PPS_IMPOSE_NONCE, 'nonce', false ) ) {
+        wp_send_json_error( array( 'message' => 'Unauthorized' ), 403 );
+    }
+    if ( function_exists( 'set_time_limit' ) ) @set_time_limit( 300 );
+    $data = pps_impose_chunk_bytes();
+    if ( is_wp_error( $data ) ) pps_impose_chunk_send( $data );
+    pps_impose_chunk_send( pps_impose_chunk_put( sanitize_key( $_POST['upload_id'] ?? '' ), (int) ( $_POST['offset'] ?? 0 ), $data,
+        'user:' . get_current_user_id(), intval( $_POST['order_id'] ?? 0 ) ) );
+});
 
 add_action( 'wp_ajax_pps_impose_upload', function() {
     if ( ! current_user_can( 'manage_options' ) || ! check_ajax_referer( PPS_IMPOSE_NONCE, 'nonce', false ) ) {

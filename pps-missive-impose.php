@@ -20,6 +20,9 @@
  *                           key must never become a way to read any of it)
  *   pps_impose_upload     — IMPOSED_*.pdf / CLEAN_*.pdf into that order's folder, with an
  *                           order note saying it came from the Missive panel
+ *   pps_impose_upload_begin / pps_impose_upload_chunk — the same, for a file past PHP's
+ *                           upload limit (tool 1.70): pieces relayed to a Drive resumable
+ *                           session by pps-imposition.php's shared functions
  *   pps_impose_setups     — the office's saved setups (v1.37), the same shared list the
  *                           wp-admin screen reads and saves, through its own sanitiser
  *   pps_impose_set_status — refused: the panel never changes an order's status
@@ -36,7 +39,7 @@
 
 if ( ! defined( 'ABSPATH' ) ) exit;
 
-define( 'PPS_MPI_ACTIONS', 'pps_impose_list,pps_impose_download,pps_impose_upload,pps_impose_setups,pps_impose_set_status,pps_impose_set_hidden' );
+define( 'PPS_MPI_ACTIONS', 'pps_impose_list,pps_impose_download,pps_impose_upload,pps_impose_upload_begin,pps_impose_upload_chunk,pps_impose_setups,pps_impose_set_status,pps_impose_set_hidden' );
 
 /** The token a page for $order_id carries; '' when there is no panel key yet. */
 function pps_mpi_token( $order_id ) {
@@ -170,7 +173,7 @@ function pps_mpi_ajax() {
         $token = function_exists( 'pps_gdrive_get_access_token' ) ? pps_gdrive_get_access_token() : false;
         if ( ! $token ) wp_send_json_error( array( 'message' => 'Google Drive not connected — reconnect under PPS Calculators → Google Drive' ), 502 );
         $resp = wp_remote_get( 'https://www.googleapis.com/drive/v3/files/' . rawurlencode( $file_id ) . '?alt=media', array(
-            'headers' => array( 'Authorization' => 'Bearer ' . $token ), 'timeout' => 120, 'stream' => true, 'filename' => wp_tempnam( 'pps-impose-art' ),
+            'headers' => array( 'Authorization' => 'Bearer ' . $token ), 'timeout' => 900, 'stream' => true, 'filename' => wp_tempnam( 'pps-impose-art' ),
         ) );
         if ( is_wp_error( $resp ) ) wp_send_json_error( array( 'message' => 'Drive download failed: ' . $resp->get_error_message() ), 502 );
         $tmp = $resp['filename'] ?? ''; $code = wp_remote_retrieve_response_code( $resp );
@@ -184,6 +187,20 @@ function pps_mpi_ajax() {
         readfile( $tmp ); // binary PDF bytes — not HTML output
         @unlink( $tmp );
         exit;
+    }
+
+    // Large files (tool 1.70): the same pieces-to-a-Drive-session path as the wp-admin
+    // screen, through its functions, bound to THIS order and this page's token.
+    if ( $action === 'pps_impose_upload_begin' || $action === 'pps_impose_upload_chunk' ) {
+        if ( (int) ( $_POST['order_id'] ?? 0 ) !== $order_id ) wp_send_json_error( array( 'message' => 'This page files only to order #' . $order_id . '.' ), 403 );
+        if ( ! function_exists( 'pps_impose_chunk_begin' ) ) wp_send_json_error( array( 'message' => 'Large uploads need imposition v1.70 or later on the site.', 'fatal' => true ) );
+        if ( $action === 'pps_impose_upload_begin' ) {
+            pps_impose_chunk_send( pps_impose_chunk_begin( $order, $folder_id, sanitize_file_name( $_POST['filename'] ?? '' ), (int) ( $_POST['size'] ?? 0 ), 'mpi:' . $order_id, 'from the Missive panel' ) );
+        }
+        if ( function_exists( 'set_time_limit' ) ) @set_time_limit( 300 );
+        $data = pps_impose_chunk_bytes();
+        if ( is_wp_error( $data ) ) pps_impose_chunk_send( $data );
+        pps_impose_chunk_send( pps_impose_chunk_put( sanitize_key( $_POST['upload_id'] ?? '' ), (int) ( $_POST['offset'] ?? 0 ), $data, 'mpi:' . $order_id, $order_id ) );
     }
 
     if ( $action === 'pps_impose_upload' ) {
@@ -220,6 +237,10 @@ function pps_mpi_page( $html, $order_id, $ajax_url ) {
         // v1.34: the imposed PDF comes back as a form POST, so PHP's upload limit applies —
         // the tool refuses an oversize one with the real reason instead of a failed upload.
         'maxUpload'     => function_exists( 'wp_max_upload_size' ) ? (int) wp_max_upload_size() : 0,
+        // 1.70: anything larger goes up in pieces, when pps-imposition.php carries that path.
+        'chunkUpload'   => function_exists( 'pps_impose_chunk_begin' ),
+        'chunkBytes'    => function_exists( 'pps_impose_chunk_size' ) ? pps_impose_chunk_size() : 0,
+        'maxBytes'      => defined( 'PPS_IMPOSE_MAX_BYTES' ) ? PPS_IMPOSE_MAX_BYTES : 0,
     ), JSON_HEX_TAG | JSON_HEX_AMP | JSON_UNESCAPED_SLASHES );
     $html = str_replace( '</head>', '<script>window.PPS_IMPOSE_CFG = ' . $cfg . ";</script>\n</head>", $html );
     // Cloudflare's Rocket Loader rewrites every script on a front-end page (wp-admin is exempt),

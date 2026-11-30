@@ -743,6 +743,102 @@ download the imposed PDF. Useful for testing and one-off jobs.
     prints 13×19″", viewport taller than wide. Harness: `cases_port.json`,
     `ui_port.mjs`.
 
+  ### Large files, and a fidelity audit of the variable-data job (1.70)
+
+  Owner, 2026-11-30: "raise the upload cap, some files are 500mb. Test for fidelity —
+  ensure it is ready to use in 12 hours."
+
+  **Filing to Drive — up to 2 GB, in pieces.** The single form POST could never carry a
+  150 MB output: `upload_max_filesize` / `post_max_size`, the web server's body limit,
+  any proxy in front, and then `pps_gdrive_upload_file()` reading the whole file into
+  memory for one PUT with a 120 s timeout. No one setting fixes all four, so a file past
+  16 MB (or past PHP's own limit, whichever is lower) does not go that way at all:
+
+  - `pps_impose_upload_begin` — the server opens a Drive **resumable** session for the
+    named file (the OAuth token never leaves the server) and keeps its URL in a transient
+    (`pps_impose_up_<id>`, 12 h) under a random upload id bound to the user and the order.
+  - `pps_impose_upload_chunk` — the tool posts the file in pieces (8 MB, a multiple of
+    Drive's 256 KiB rule; `pps_impose_chunk_size()` shrinks it when PHP's limit is under
+    9 MB); each piece is relayed straight to the session with a `Content-Range`
+    (`'redirection' => 0`, because the session answers **308** while incomplete and an
+    HTTP layer that follows redirects mishandles it). Nothing is written to disk and no
+    request carries more than one piece. Drive's `Range` header — not the tool's count —
+    is the next offset, so a lost or repeated piece resynchronises instead of corrupting
+    the file; a timeout or 5xx is followed by a status probe (`bytes */size`) before the
+    tool is told where to resume. The last piece returns the file id; the order note and
+    the listing refresh follow, exactly as for the single POST.
+  - Both hosts (wp-admin nonce, Missive order token) authorise their own way and call the
+    same functions in `pps-imposition.php`. `CFG.chunkUpload` / `chunkBytes` /
+    `maxBytes` tell the tool the path exists; a site without it keeps the old refusal.
+  - Tool: `uploadPdfToOrder(cfg, orderId, filename, bytes, onPct)` is the ONE upload
+    function (Send to Drive, bulk impose, CLEAN copy, Retouch) — single POST for small
+    files, pieces above; six tries per piece with backoff; an expired session stops it
+    and says so; the button reads `Uploading… 42%`.
+  - Artwork downloads from Drive: timeout 120 s → 900 s.
+  - Gates: `tools-impose-chunk-test.php` + `tools-impose-chunk-mock.mjs` (24 checks: the
+    real PHP functions over real HTTP against a mock that keeps Drive's rules — a dropped
+    piece, a piece stored but unacknowledged, a lost answer to the final piece, out of
+    step, another user, another order, a ragged piece, not a PDF, a 2 MB PHP limit, the
+    2 GB ceiling), and `ui_upload.mjs` (16 checks from the browser: 3 MB single POST,
+    60 MB and **500 MB** in pieces with SHA-256 equal, five injected faults, an expired
+    session, an old server, the ceiling). **Not verified here: a round trip against the
+    real Drive API** — no session in this environment can sign in to wp-admin.
+
+  **The engine at that size.** A 417 MB variable file (1,989 records) killed the tab.
+  Two copies of every scan were pure waste: pdf-lib's `PDFRawStream.clone()` duplicates
+  a stream's bytes each time an object is copied between documents — now it shares
+  them (stream contents are never modified in place here; every pass that changes a
+  stream registers a new one), and pdf.js was handed a full copy of the file at every
+  open — `pdfjsOpen(bytes)` now serves an array of 24 MB or more by **range**
+  (`PDFDataRangeTransport`, a copy of only the pieces asked for; small files keep the
+  plain path). The merge also drops `spec.vdp.bytes` once merged.
+
+  **What the audit found, beyond the upload.**
+
+  - *The master is not 12.6 × 9.18″.* It is an **A4 card (8.27 × 11.69″) with 0.125″
+    bleed, crop marks, colour bars and page information**, exported "with Marks and
+    Bleed" and no TrimBox. Read as its page size it printed its own marks inside the
+    tool's, reported NO BLEED over art that has it, and priced 1-up where the card is
+    2-up — the whole of 1.68's "defaults to 1-up" report. `detectMarksTrim()` (drop
+    time, only when nothing better than "exact media size" was found): the page minus an
+    equal margin on every side must be a size a shop trims to (`marksTrimCandidates()`,
+    `MARK_TRIMS` + the saddle presets, margin 0.28–1.1″), **and** crop marks must
+    actually be drawn where that trim says (`confirmCropMarks()`: a 144 DPI render, a
+    thin dark line on each trim edge's extension out in the margin, six of eight). Either
+    test alone guesses; a full-bleed 9.5 × 12 page and a framed white one both stay
+    9.5 × 12. With the A4 trim the existing 1.48 crop takes over: the page is placed at
+    100 %, centred, the designer's marks fall outside the bleed clip, the tool's marks
+    sit on the real trim, and the layout is 2-up without anything being dictated.
+  - *Address type was RGB black.* A browser export sets its type `0 0 0 rg`; a RIP
+    separates that into four colours, and 11 pt type shows fringes at the slightest
+    misregister. `stripWhiteFills(doc, pages, { white, kNeutral })` now also rewrites
+    every neutral DeviceRGB colour (R = G = B) as DeviceGray — black toner only
+    (`spec.vdp.kBlack`, default on, a tick in the Variable data section) — and reaches
+    the **form XObjects** a page draws, not just the page's own stream.
+  - *The merge dropped what `embedPage` drops.* `vdpMergeBytes()` now carries page-level
+    transparency groups (`carryGroups`) and optional content (`collectPendingOC` /
+    `writeOCProperties`) into the merged source, as the core does for its own embeds — a
+    layer hidden in the master would otherwise have printed. Fixture: `fx_master_oc.pdf`
+    (hidden black slab: 0.02 % dark pixels on the sheet).
+  - *Head direction is a choice the control did not name.* "Back rotation" offered Auto /
+    None / 180°, absolute turns whose effect depends on the layout. It is now **Back of
+    the piece: Head to head · Head to toe · 0° · 180°** — `spec.backRotate = "toe"`
+    resolves to whatever is the opposite of head-to-head for the cell's turn and the
+    flip edge. (The owner's variable file stores its letters upside-down, which makes a
+    top-fold card open the right way up under Head to head — leave it there.)
+
+  **The audit itself** (`audit_vdp.py`, every record and every sheet of the real
+  663-record output, 150 MB, 332 duplex sheets, A4 2-up on 13×19): each front carries
+  exactly its records' addresses in order (663/663, 67 of them repeated names resolved
+  by position); each back carries exactly its records' scans (663/663 by picture
+  digest), on the back of its own address across the flip edge; every scan's stored
+  bytes are in the output unchanged (663 image streams identical — not recompressed,
+  not resampled); the master's photographs likewise, still DeviceCMYK; every address
+  sits where the variable page puts it, measured from the master's own photograph
+  (worst error 0.0001″); artwork fonts embedded (the master's, and Arimo for the
+  addresses); no white fill left in any variable page; no RGB black left; 1,326
+  Multiply graphics states; fronts carry the master's ink (0.44 of the sheet).
+
   ### Variable data — master + variable per record, white never paints the master out (1.69)
 
   Owner, 2026-11-30, with a photo of the press sheet: "I tried to impose two pieces of

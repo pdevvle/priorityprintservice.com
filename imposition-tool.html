@@ -293,7 +293,7 @@
 </style>
 </head>
 <body>
-<div class="imp-build">BUILD 2026-11-30 06:00 UTC · IMPOSE-V1.69</div>
+<div class="imp-build">BUILD 2026-11-30 12:00 UTC · IMPOSE-V1.70</div>
 <div id="pps-impose-root"></div>
 <script type="text/babel">
 // PRIORITY PRINT SERVICE — Auto-Imposition Tool v1
@@ -302,6 +302,34 @@
 // failure modes and their fixes are tagged (a)(b)(c)(d) below.
 const { useState, useEffect, useMemo, useRef } = React;
 const PL = window.PDFLib;
+// ── Memory (1.70) ───────────────────────────────────────────────────────────
+// A 417 MB variable-data file (1,989 records) killed the tab: every stage
+// held its own copy of the scans. Two of those copies were pure waste.
+// (1) pdf-lib's PDFRawStream.clone() duplicates the stream's bytes each time
+//     an object is copied between documents (source → merged source → press
+//     sheets). Stream contents are never modified in place — every pass here
+//     that changes a stream registers a NEW one — so the clone can share the
+//     bytes. Output is byte-identical; only the duplicate allocation goes.
+if (PL && PL.PDFRawStream && !PL.PDFRawStream.prototype.__ppsShare) {
+  PL.PDFRawStream.prototype.clone = function (context) { return PL.PDFRawStream.of(this.dict.clone(context), this.contents); };
+  PL.PDFRawStream.prototype.__ppsShare = true;
+}
+// (2) pdf.js takes ownership of the bytes it is given, so every open passed
+//     a full copy (`bytes.slice(0)`) — the viewport, the ink guard and the
+//     bleed probes each held one. A large array is served to pdf.js by RANGE
+//     instead: it asks for the pieces it needs and gets a copy of just those.
+//     Small files keep the plain path they have always used.
+const PDFJS_RANGE_MIN = 24 * 1048576;
+function pdfjsOpen(bytes) {
+  if (!bytes || bytes.length < PDFJS_RANGE_MIN || !window.pdfjsLib || !pdfjsLib.PDFDataRangeTransport) return pdfjsLib.getDocument({ data: bytes.slice(0) });
+  const len = bytes.length;
+  class Transport extends pdfjsLib.PDFDataRangeTransport {
+    // always a COPY of the piece: pdf.js transfers (detaches) a chunk that spans its whole buffer
+    requestDataRange(begin, end) { Promise.resolve().then(() => { try { this.onDataRange(begin, bytes.slice(begin, Math.min(end, len))); } catch (e) { /* the document was destroyed */ } }); }
+    abort() {}
+  }
+  return pdfjsLib.getDocument({ range: new Transport(len, bytes.slice(0, Math.min(len, 262144))), length: len, rangeChunkSize: 1048576, disableAutoFetch: true, disableStream: true });
+}
 const CFG = window.PPS_IMPOSE_CFG || null; // injected by pps-imposition.php in wp-admin
 
 // ═══════════════════════════════════════════════════════════════
@@ -3063,7 +3091,7 @@ async function imposeSaddle(artBytes, spec, layout) {
       if (art.hasBleed && (abm || i === 0) && !art.ringChecked) {
         art.ringChecked = true;
         try {
-          if (!inkDoc) inkDoc = await pdfjsLib.getDocument({ data: artBytes.slice(0) }).promise;
+          if (!inkDoc) inkDoc = await pdfjsOpen(artBytes).promise;
           const ring = await detectBleedInk(inkDoc, i, art);
           if (ring && ring.empty) {
             art.bleedEmpty = true;
@@ -3088,7 +3116,7 @@ async function imposeSaddle(artBytes, spec, layout) {
       if (abm && (art.ownBleed < layout.bleed - SYNTH_TOL || inset > 0)) {
         let gaps = null;
         try {
-          if (!inkDoc) inkDoc = await pdfjsLib.getDocument({ data: artBytes.slice(0) }).promise;
+          if (!inkDoc) inkDoc = await pdfjsOpen(artBytes).promise;
           if (spec.addBleedSmart !== false) gaps = await detectInkGaps(inkDoc, i, art);
         } catch (e) { warnings.push(`add-bleed ink detection failed on page ${i + 1} (${e.message}) — synthesized from the page edge instead`); }
         if (abm === "auto") {
@@ -3783,7 +3811,7 @@ async function forceGreyPagesBytes(bytes, pages, colour, process) {
   const want = pages.filter(p => p >= 1 && p <= n);
   const label = colour ? "Rasterise pages" : "Force greyscale";
   if (!want.length) return { bytes, note: `${label}: no listed page exists in the ${n}-page file — nothing changed.` };
-  const pdfjs = await pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
+  const pdfjs = await pdfjsOpen(bytes).promise;
   for (const pno of want) {
     const page = doc.getPage(pno - 1);
     const mb = pageBox(page);                  // pdf.js renders the CropBox view — draw the raster over the same box
@@ -4414,7 +4442,7 @@ async function splitSpreadsBytes(bytes, spec) {
 // ink guard and to tell "blank by design" from "did not embed".
 const GUARD_DPI = 24;
 async function inkFraction(bytes, pageIndex) {
-  const pdf = await pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
+  const pdf = await pdfjsOpen(bytes).promise;
   try {
     const page = await pdf.getPage(pageIndex + 1);
     const vp = page.getViewport({ scale: GUARD_DPI / 72 });
@@ -4429,7 +4457,7 @@ async function inkFraction(bytes, pageIndex) {
   } finally { try { pdf.destroy(); } catch (e) {} }
 }
 async function emptySides(bytes) {
-  const pdf = await pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
+  const pdf = await pdfjsOpen(bytes).promise;
   const empty = [];
   try {
     for (let i = 1; i <= pdf.numPages; i++) {
@@ -4579,7 +4607,8 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
     await progress("Loading the variable data file", 0.07);
     const r = await vdpMergeBytes(artBytes, backBytes, spec.vdp.bytes, spec, vdpPreviewCap(spec));
     artBytes = r.bytes; backBytes = null;
-    spec = { ...spec, multiMode: "gang", sides: r.twoSided ? 2 : 1, vdpSlug: r.slug, heal: spec.heal && spec.heal.F ? null : spec.heal };
+    spec = { ...spec, multiMode: "gang", sides: r.twoSided ? 2 : 1, vdpSlug: r.slug, heal: spec.heal && spec.heal.F ? null : spec.heal,
+             vdp: { ...spec.vdp, bytes: null } };          // merged: nothing downstream needs the variable file's bytes again
     pre.push(...r.notes);
     fontsMissing.push(...r.fontsMissing.filter(x => !fontsMissing.includes(x)));
     // The variable file is part of the source now: its RGB is the source's, not this run's.
@@ -4777,7 +4806,7 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
   async function inkDocFor(which) { // lazy pdf.js rasterizer per source file
     if (!inkDocs[which]) {
       const src = which === "F" ? (gang ? gang[0].bytes : artBytes) : which === "B" ? backBytes : gang[+which.slice(1)].bytes;
-      inkDocs[which] = await pdfjsLib.getDocument({ data: src.slice(0) }).promise;
+      inkDocs[which] = await pdfjsOpen(src).promise;
     }
     return inkDocs[which];
   }
@@ -4966,8 +4995,13 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
         if (sideIdx === 1) {
           const headVertical = art.cellRotate % 180 === 0;
           const autoTumble = flip === "short" ? !headVertical : headVertical;
-          const bmode = spec.backRotate === 0 || spec.backRotate === 180 ? spec.backRotate : "auto";
-          extraRot = bmode === "auto" ? (autoTumble ? 180 : 0) : bmode;
+          // "toe" (1.70): head to toe against the front — the opposite of what
+          // registers head to head, whatever the cell's turn and the flip edge
+          // make that. A top-fold card or a wall calendar opens upright only
+          // this way; 0 / 180 stay as the absolute overrides they always were.
+          const bmode = spec.backRotate === 0 || spec.backRotate === 180 ? spec.backRotate : spec.backRotate === "toe" ? "toe" : "auto";
+          extraRot = bmode === "auto" ? (autoTumble ? 180 : 0) : bmode === "toe" ? (autoTumble ? 0 : 180) : bmode;
+          if (bmode === "toe" && !tumbleNoted) { tumbleNoted = true; warnings.push("back printed HEAD TO TOE against the front (Back of the piece: head to toe) — turn the cut piece over top-to-bottom and the back reads upright; a top-fold card opens the right way up."); }
           if (extraRot && !tumbleNoted) { tumbleNoted = true; warnings.push(`back rotated 180° (${bmode === "auto" ? "auto — registers with front under " + (spec.sheetFlip || "short") + "-edge flip" + (layout.sheet.portrait ? " (portrait sheet)" : "") : "manual tumble"})`); }
         }
         placeInCell(page, embedded, art, cell, extraRot + (frontCell.patRot || 0));
@@ -5080,6 +5114,77 @@ function knownTrim(w, h) {
   return SADDLE_PRESETS.some(pr => (near(pr.w, w) && near(pr.h, h)) || (near(pr.w, h) && near(pr.h, w)))
       || COMMON_TRIMS.some(([a, b]) => (near(a, w) && near(b, h)) || (near(a, h) && near(b, w)));
 }
+// ── A marks-and-bleed export with no TrimBox (1.70) ────────────────────────
+// The owner's Christmas-card master is a 9.18 × 12.6″ page holding an A4
+// card (8.27 × 11.69″) with 0.125″ bleed, crop marks, colour bars and page
+// information — exported "with Marks and Bleed" and no TrimBox. Read as its
+// page size it prints its own marks inside the tool's, reports NO BLEED over
+// art that has it, and prices 1-up where the card is 2-up. Two steps, both
+// needed: the page minus an equal margin on every side must be a size a shop
+// trims to (the candidates), and the crop marks must actually be drawn where
+// that trim says they are (the raster check). Either alone guesses.
+const MARK_TRIMS = [[8.5, 11], [5.5, 8.5], [4, 6], [5, 7], [6, 9], [4.25, 5.5], [4.25, 11], [3.667, 8.5], [8, 10], [9, 12], [6, 11], [11, 17], [8.5, 14], [12, 18], [3.5, 2], [4, 9],
+                    [8.268, 11.693], [5.827, 8.268], [4.134, 5.827], [11.693, 16.535]];
+function marksTrimCandidates(w, h) {
+  const sizes = MARK_TRIMS.concat(SADDLE_PRESETS.map(p => [p.w, p.h])), out = [];
+  for (const [a, b] of sizes) for (const [tw, th] of [[a, b], [b, a]]) {
+    const mx = (w - tw) / 2, my = (h - th) / 2;
+    if (mx >= 0.28 && mx <= 1.1 && Math.abs(mx - my) < 0.03 && !out.some(o => Math.abs(o.w - tw) < 0.01 && Math.abs(o.h - th) < 0.01)) out.push({ w: tw, h: th, m: (mx + my) / 2 });
+  }
+  return out;
+}
+// Are crop marks drawn at this trim? Each corner has two: a thin line ON the
+// trim edge's extension, out in the margin beyond the bleed. Six of eight is
+// a yes (a colour bar or page-information line can sit on one).
+async function confirmCropMarks(bytes, cand, bleed) {
+  const DPI = 144, pdf = await pdfjsOpen(bytes).promise;
+  try {
+    const r = await renderPageRaw(await pdf.getPage(1), DPI);
+    const c = r.canvas || r, W = c.width, H = c.height;
+    const d = c.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+    const lum = (x, y) => { if (x < 0 || y < 0 || x >= W || y >= H) return 255; const i = (y * W + x) * 4; return d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114; };
+    const dpi = (r.scale || DPI / 72) * 72;               // renderPageRaw caps very large pages
+    const pw = W / dpi, ph = H / dpi;
+    const fits = Math.abs((pw - cand.w) / 2 - cand.m) < 0.06 && Math.abs((ph - cand.h) / 2 - cand.m) < 0.06;
+    const turned = Math.abs((pw - cand.h) / 2 - cand.m) < 0.06 && Math.abs((ph - cand.w) / 2 - cand.m) < 0.06;
+    if (!fits && !turned) return false;
+    const tw = fits ? cand.w : cand.h, th = fits ? cand.h : cand.w;
+    const x0 = (pw - tw) / 2, x1 = x0 + tw, y0 = (ph - th) / 2, y1 = y0 + th;
+    const far = 0.06, near = Math.max(0.14, (bleed || 0.125) + 0.03);       // the band a mark must cross, in from the page edge
+    const px = v => Math.round(v * dpi);
+    // a mark: along the band, most positions have a dark pixel within ±2 px of the line and light paper 8 px to either side
+    const lineAt = (fixed, a, b, vertical) => {
+      let hit = 0, n = 0;
+      for (let t = px(a); t <= px(b); t++) {
+        n++;
+        let dark = 255; for (let k = -2; k <= 2; k++) dark = Math.min(dark, vertical ? lum(px(fixed) + k, t) : lum(t, px(fixed) + k));
+        const side = Math.min(vertical ? lum(px(fixed) - 8, t) : lum(t, px(fixed) - 8), vertical ? lum(px(fixed) + 8, t) : lum(t, px(fixed) + 8));
+        if (dark < 215 && side > 225) hit++;
+      }
+      return n > 3 && hit / n >= 0.5;
+    };
+    let found = 0;
+    for (const x of [x0, x1]) { if (lineAt(x, far, y0 - near, true)) found++; if (lineAt(x, y1 + near, ph - far, true)) found++; }
+    for (const y of [y0, y1]) { if (lineAt(y, far, x0 - near, false)) found++; if (lineAt(y, x1 + near, pw - far, false)) found++; }
+    return found >= 6 ? found : false;
+  } catch (e) { return false; }
+  finally { try { pdf.destroy(); } catch (e) {} }
+}
+async function detectMarksTrim(doc, bytes, bleed) {
+  const page = doc.getPage(0);
+  if (getPageBox(page, "TrimBox")) { const tb = getPageBox(page, "TrimBox"), mb = pageBox(page); if (Math.abs(tb.w - mb.w) > 1 || Math.abs(tb.h - mb.h) > 1) return null; }
+  const mb = pageBox(page), rotSwap = (((page.getRotation().angle % 360) + 360) % 360) % 180 !== 0;
+  const pw = mb.w / PT, ph = mb.h / PT;                     // the page as stored — the raster check renders it that way
+  for (const cand of marksTrimCandidates(pw, ph)) {
+    const n = await confirmCropMarks(bytes, cand, bleed);
+    if (n) {
+      const w = rotSwap ? cand.h : cand.w, h = rotSwap ? cand.w : cand.h;
+      return { w: snapT(w), h: snapT(h), marks: n, margin: cand.m,
+               method: `the file's own crop marks (${n} of 8 found): a ${snapT(w)}×${snapT(h)}″ trim inside a ${snapT(rotSwap ? ph : pw)}×${snapT(rotSwap ? pw : ph)}″ page exported with marks and bleed, no TrimBox` };
+    }
+  }
+  return null;
+}
 function detectTrim(doc, bleed) {
   const page = doc.getPage(0);
   const rotSwap = (((page.getRotation().angle % 360) + 360) % 360) % 180 !== 0;
@@ -5156,17 +5261,25 @@ function vdpRecordCount(front, back, total) {
 // q/Q stack; a page that paints an inline image is skipped untouched — the
 // tokenizer cannot carry its binary safely.
 const WHITE_FILL_OPS = { "f": "n", "F": "n", "f*": "n", "B": "S", "B*": "S", "b": "s", "b*": "s" };
-function stripWhiteFills(doc, pageNos) {
+function stripWhiteFills(doc, pageNos, opts) {
+  // opts.white (default on): pure-white fills → no-ops. opts.kNeutral: every
+  // neutral DeviceRGB colour (R = G = B — black type, grey rules) is rewritten
+  // as DeviceGray, so it separates to BLACK TONER ONLY. A browser or Word
+  // export sets its type `0 0 0 rg`; a RIP converts RGB black through its
+  // profile to four colours, and 11 pt address type then prints with colour
+  // fringes at the slightest misregister (1.70).
+  const doWhite = !opts || opts.white !== false, doK = !!(opts && opts.kNeutral);
   const ctx = doc.context, pages = doc.getPages();
   const nums = pageNos && pageNos.length ? [...new Set(pageNos)] : pages.map((_, i) => i + 1);
   const isNum = v => /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v);
   const one = v => Math.abs(+v - 1) < 0.02, zero = v => Math.abs(+v) < 0.02;
-  let removed = 0, touched = 0, skipped = 0;
-  for (const pno of nums) {
-    const page = pages[pno - 1]; if (!page) continue;
-    const src = pageContentText(page); if (!src) continue;
+  let removed = 0, touched = 0, skipped = 0, kOps = 0;
+  const neutral = a => a.length === 3 && a.every(isNum) && Math.max(+a[0], +a[1], +a[2]) - Math.min(+a[0], +a[1], +a[2]) < 0.004;
+  // One content stream → its rewritten text, or null when nothing changed
+  // (or it carries an inline image the tokenizer must not touch).
+  const rewrite = src => {
     const toks = tokenizeContent(src);
-    if (toks.some(t => t.k === "op" && t.v === "BI")) { skipped++; continue; }
+    if (toks.some(t => t.k === "op" && t.v === "BI")) return { skip: true };
     const out = []; let pend = [], white = false, hits = 0; const stack = [];
     for (const t of toks) {
       if (t.k !== "op") { pend.push(t.v); continue; }
@@ -5178,15 +5291,44 @@ function stripWhiteFills(doc, pageNos) {
       else if (op === "k") white = pend.length >= 4 && pend.slice(-4).every(zero);
       else if (op === "sc" || op === "scn") { const n = pend.filter(isNum); white = !pend.some(v => v.startsWith("/")) && (n.length === 1 ? one(n[0]) : n.length === 3 ? n.every(one) : n.length === 4 ? n.every(zero) : false); }
       else if (op === "cs") white = false;
-      else if (WHITE_FILL_OPS[op] && white) { out.push(pend.concat(WHITE_FILL_OPS[op]).join(" ")); pend = []; hits++; continue; }
+      if (doK && (op === "rg" || op === "RG") && neutral(pend)) { out.push(`${pend[0]} ${op === "rg" ? "g" : "G"}`); pend = []; hits++; kOps++; continue; }
+      if (doWhite && WHITE_FILL_OPS[op] && white) { out.push(pend.concat(WHITE_FILL_OPS[op]).join(" ")); pend = []; hits++; removed++; continue; }
       out.push(pend.concat(op).join(" ")); pend = [];
     }
     if (pend.length) out.push(pend.join(" "));
-    if (!hits) continue;
-    page.node.set(PL.PDFName.of("Contents"), ctx.register(ctx.flateStream(out.join("\n"))));
-    removed += hits; touched++;
+    return hits ? { text: out.join("\n") } : null;
+  };
+  // Form XObjects the page draws (Chrome wraps each image in one; other
+  // exporters put the whole page in one): rewritten in place, once each.
+  const seenForms = new Set();
+  const doForms = (res, depth) => {
+    const xo = res ? asDict(ctx.lookup(res.get(PL.PDFName.of("XObject")))) : null;
+    if (!xo || depth > 6) return;
+    for (const [, ref] of xo.entries()) {
+      if (!(ref instanceof PL.PDFRef) || seenForms.has(ref.toString())) continue;
+      seenForms.add(ref.toString());
+      const st = ctx.lookup(ref);
+      if (!(st instanceof PL.PDFStream) || String(st.dict.get(PL.PDFName.of("Subtype"))) !== "/Form") continue;
+      try {
+        const r = rewrite(streamText(st));
+        if (r && r.text != null) {
+          const d = {};
+          for (const [k, v] of st.dict.entries()) { const nm = k.toString(); if (nm !== "/Filter" && nm !== "/Length" && nm !== "/DecodeParms") d[nm.slice(1)] = v; }
+          ctx.assign(ref, ctx.flateStream(r.text, d));
+        }
+      } catch (e) { /* an unreadable form is left exactly as it is */ }
+      doForms(asDict(ctx.lookup(st.dict.get(PL.PDFName.of("Resources")))), depth + 1);
+    }
+  };
+  for (const pno of nums) {
+    const page = pages[pno - 1]; if (!page) continue;
+    const src = pageContentText(page);
+    const r = src ? rewrite(src) : null;
+    if (r && r.skip) { skipped++; continue; }
+    if (r && r.text != null) { page.node.set(PL.PDFName.of("Contents"), ctx.register(ctx.flateStream(r.text))); touched++; }
+    try { doForms(pageResources(page.node), 0); } catch (e) { /* forms are best-effort */ }
   }
-  return { removed, pages: touched, skipped };
+  return { removed, pages: touched, skipped, kOps };
 }
 // How many records a preview run needs: previewSheets × the cells per sheet.
 function vdpPreviewCap(spec) {
@@ -5212,9 +5354,9 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, maxPieces) 
   const fontsMissing = [];
   notes.push(...fontNotes(vdoc, "variable data file", spec, fontsMissing));
   let stripped = null;
-  if (v.stripWhite !== false) {
+  if (v.stripWhite !== false || v.kBlack !== false) {
     const used = [...new Set([...rc.front, ...rc.back].filter(Boolean))];
-    stripped = stripWhiteFills(vdoc, used);
+    stripped = stripWhiteFills(vdoc, used, { white: v.stripWhite !== false, kNeutral: v.kBlack !== false });
   }
   const out = await PL.PDFDocument.create();
   const mFront = mdoc.getPage(0);
@@ -5267,11 +5409,28 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, maxPieces) 
     }
   }
   await progress("Saving the merged source", 0.19);
+  // What embedPage drops, carried exactly as the core carries it (1.70): a
+  // page-level transparency /Group (or the master's own blends composite
+  // against the wrong backdrop), and /OCProperties (or a layer hidden in the
+  // master or the variable file would print).
+  await carryGroups(out, [mF, mB, ...[...cache.values()].map(c => c.form)].filter(Boolean));
+  let ocHidden = 0;
+  try {
+    const acc = { all: new Map(), off: new Map() }, pend = [];
+    const ocM = srcHiddenOCGRefs(mdoc);
+    if (ocM.any) { pend.push({ ref: mF.ref, srcRes: pageResources(mFront.node), hidden: ocM.hidden }); if (mB && !bdoc) pend.push({ ref: mB.ref, srcRes: pageResources(mBack.node), hidden: ocM.hidden }); }
+    if (bdoc && mB) { const ocB = srcHiddenOCGRefs(bdoc); if (ocB.any) pend.push({ ref: mB.ref, srcRes: pageResources(mBack.node), hidden: ocB.hidden }); }
+    const ocV = srcHiddenOCGRefs(vdoc);
+    if (ocV.any) for (const [pno, c] of cache) pend.push({ ref: c.form.ref, srcRes: pageResources(vdoc.getPage(pno - 1).node), hidden: ocV.hidden });
+    if (pend.length) { collectPendingOC(out, pend, acc); ocHidden = writeOCProperties(out, acc); }
+  } catch (e) { notes.push("⚠ Layer visibility could not be carried into the merged source (" + e.message + ") — if the master or the variable file has hidden layers, flatten them before merging."); }
   const bytes = await out.save({ useObjectStreams: false });
   const unusedMaster = mdoc.getPageCount() - (twoSided && !bdoc ? 2 : 1);
   const d = l => l.length <= 6 ? l.join(",") : `${l[0]}…${l[l.length - 1]} (${l.length})`;
   notes.unshift(`VARIABLE DATA: ${rc.pieces} record${rc.pieces === 1 ? "" : "s"} from "${v.name || "variable file"}" (${total} pages) over the master's page 1${twoSided ? (bdoc ? " and the back file" : mBack ? " and page 2" : " (no master back — back is the variable page alone)") : ""}: front ← variable pages ${d(rc.front)}${rc.back.length ? `, back ← ${d(rc.back)}` : ""}; ${blend === PL.BlendMode.Multiply ? "MULTIPLY blend (white in the variable page vanishes)" : "NORMAL blend (the variable page is opaque)"}; anchored ${anchor}${dx || dy ? ` shifted ${(+v.dx || 0)}″ right ${(+v.dy || 0)}″ down` : ""}${rot ? `, turned ${rot}° clockwise` : ""}${sc !== 1 ? `, scale ${Math.round(sc * 100)}%` : ""}.`
-    + (stripped ? ` White fills removed: ${stripped.removed} on ${stripped.pages} page${stripped.pages === 1 ? "" : "s"}${stripped.skipped ? ` (${stripped.skipped} page${stripped.skipped === 1 ? "" : "s"} with inline images left as they are)` : ""}.` : "")
+    + (stripped && v.stripWhite !== false ? ` White fills removed: ${stripped.removed} on ${stripped.pages} page${stripped.pages === 1 ? "" : "s"}${stripped.skipped ? ` (${stripped.skipped} page${stripped.skipped === 1 ? "" : "s"} with inline images left as they are)` : ""}.` : "")
+    + (stripped && stripped.kOps ? ` Neutral RGB set to black-only (DeviceGray): ${stripped.kOps} colour operator${stripped.kOps === 1 ? "" : "s"} — black type prints with black toner alone.` : "")
+    + (ocHidden ? ` ${ocHidden} hidden layer${ocHidden === 1 ? "" : "s"} kept hidden.` : "")
     + (unusedMaster > 0 ? ` Master pages ${twoSided && !bdoc ? 3 : 2}–${mdoc.getPageCount()} are not used.` : "")
     + (n < rc.pieces ? ` Preview: the first ${n} records merged.` : ""));
   let rgb = { images: 0, ops: 0 }; try { rgb = rgbCensus(vdoc); } catch (e) { rgb = { images: 0, ops: 0, unknown: true }; }
@@ -5471,7 +5630,7 @@ function imposedFilename(spec, layout) {
 }
 
 // Engine surface for headless tests / console debugging
-window.__ppsImpose = { parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, stripWhiteFills };
+window.__ppsImpose = { parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, stripWhiteFills, uploadPdfToOrder, marksTrimCandidates, confirmCropMarks, detectMarksTrim };
 
 // ═══════════════════════════════════════════════════════════════
 // UI
@@ -5686,7 +5845,7 @@ function SheetViewport({ res, layout, zoom, setZoom, rulers, fit }) {
     let dead = false;
     setPdf(null);
     if (!res || !res.bytes) return;
-    pdfjsLib.getDocument({ data: res.bytes.slice(0) }).promise.then(d => { if (!dead) setPdf(d); else d.destroy(); })
+    pdfjsOpen(res.bytes).promise.then(d => { if (!dead) setPdf(d); else d.destroy(); })
       .catch(e => { console.warn("viewport: pdf.js could not open the imposed output —", e && e.message); });
     return () => { dead = true; };
   }, [res && res.bytes]);
@@ -5759,7 +5918,7 @@ function Retouch({ slot, art, strokesBySlot, onChange, onClose, order, cfg, onNo
       setBusy("Opening the file…");
       try {
         const bytes = await ppsToPdfBytes(art.bytes, slot === "B" ? "back" : "front");
-        const doc = await pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
+        const doc = await pdfjsOpen(bytes).promise;
         if (dead) return;
         setPdf(doc); setCount(doc.numPages); setPageNo(1);
       } catch (e) { onError("Retouch could not open the file: " + e.message); onClose(); }
@@ -5861,13 +6020,7 @@ function Retouch({ slot, art, strokesBySlot, onChange, onClose, order, cfg, onNo
     try {
       const r = await healed();
       const fname = `RETOUCHED_Order-${order.order_id}${order.item_id ? "-i" + order.item_id : ""}_${base()}.pdf`;
-      const fd = new FormData();
-      fd.append("action", "pps_impose_upload"); fd.append("nonce", cfg.nonce); fd.append("order_id", order.order_id); fd.append("filename", fname);
-      fd.append("file", new Blob([r.bytes], { type: "application/pdf" }), fname);
-      const resp = await fetch(cfg.ajaxUrl, { method: "POST", body: fd, credentials: "same-origin" });
-      if (!resp.ok) throw await ajaxFail(resp, "upload");
-      const j = await resp.json();
-      if (!j.success) throw new Error((j.data && j.data.message) || "upload failed");
+      await uploadPdfToOrder(cfg, order.order_id, fname, r.bytes);
       onNotice(`Retouched source filed to order #${order.order_id}'s Drive folder as ${fname} — ${r.note}`);
     } catch (e) { onError("Retouched upload failed: " + e.message); }
     setBusy("");
@@ -5947,6 +6100,72 @@ async function ajaxFail(r, what) {
   try { const j = await r.json(); msg = (j && j.data && j.data.message) || ""; } catch (e) { /* not JSON */ }
   if (r.status === 403 || r.status === 401) return new Error(`${what} failed: the admin session or its security token has expired — reload this page and try again.${msg && !/Unauthorized/i.test(msg) ? " (" + msg + ")" : ""}`);
   return new Error(`${what} failed (HTTP ${r.status}${msg ? ": " + msg : ""})`);
+}
+
+// ── Filing a PDF to an order's Drive folder (1.70) ─────────────────────────
+// Owner, 2026-11-30: "raise the upload cap, some files are 500mb." One form
+// POST cannot carry that (PHP's upload_max_filesize / post_max_size, the web
+// server's body limit, any proxy in front, and then a single 120 s PUT to
+// Drive holding the whole file in memory). So a file past 16 MB — or past
+// PHP's own limit, whichever is lower — goes up in pieces: the server opens a
+// Drive resumable session (pps_impose_upload_begin) and relays each piece
+// (pps_impose_upload_chunk). The offset to send next always comes back from
+// the server, which has it from Drive, so a lost or repeated piece
+// resynchronises instead of corrupting the file. Small files keep the single
+// POST that has filed every output so far. All four upload sites call this.
+const UPLOAD_SINGLE_MAX = 16 * 1048576;
+const UPLOAD_TRIES = 6;
+const pause = ms => new Promise(r => setTimeout(r, ms));
+async function uploadPdfToOrder(cfg, orderId, filename, bytes, onPct) {
+  const size = bytes.length, mb = n => (n / 1048576).toFixed(1);
+  const form = (action, fields) => { const fd = new FormData(); fd.append("action", action); fd.append("nonce", cfg.nonce); fd.append("order_id", orderId); Object.entries(fields || {}).forEach(([k, v]) => fd.append(k, v)); return fd; };
+  const overPhp = cfg.maxUpload > 0 && size > cfg.maxUpload;
+  if (!cfg.chunkUpload || (size <= UPLOAD_SINGLE_MAX && !overPhp)) {
+    if (overPhp) throw new Error(`${mb(size)} MB is over the server's ${(cfg.maxUpload / 1048576).toFixed(0)} MB upload limit (PHP upload_max_filesize / post_max_size), and this site's imposition plugin predates large-file filing (1.70). Download it and file it to Drive by hand.`);
+    const fd = form("pps_impose_upload", { filename });
+    fd.append("file", new Blob([bytes], { type: "application/pdf" }), filename);
+    const r = await fetch(cfg.ajaxUrl, { method: "POST", body: fd, credentials: "same-origin" });
+    if (!r.ok) throw await ajaxFail(r, "upload");
+    const j = await r.json();
+    if (!j.success) throw new Error((j.data && j.data.message) || "upload failed");
+    if (onPct) onPct(1);
+    return j.data;
+  }
+  if (cfg.maxBytes > 0 && size > cfg.maxBytes) throw new Error(`${mb(size)} MB is over the ${(cfg.maxBytes / 1073741824).toFixed(0)} GB limit for filing from the tool — download it and add it to the Drive folder by hand.`);
+  const send = async fd => {
+    const r = await fetch(cfg.ajaxUrl, { method: "POST", body: fd, credentials: "same-origin" });
+    if (r.status === 401 || r.status === 403) { const e = await ajaxFail(r, "upload"); e.fatal = true; throw e; }
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.json();
+  };
+  const b = await send(form("pps_impose_upload_begin", { filename, size }));
+  if (!b.success) throw new Error((b.data && b.data.message) || "the upload could not be started");
+  const id = b.data.upload_id, chunk = +b.data.chunk || 8 * 1048576;
+  let off = 0, tries = 0;
+  const pct = () => Math.floor(100 * off / size);
+  if (onPct) onPct(0);
+  for (;;) {
+    if (off >= size) throw new Error("Drive reports every byte received but returned no file id — check the order folder before sending it again.");
+    const fd = form("pps_impose_upload_chunk", { upload_id: id, offset: off });
+    fd.append("file", new Blob([bytes.subarray(off, Math.min(size, off + chunk))], { type: "application/octet-stream" }), "piece.bin");
+    let j;
+    try { j = await send(fd); }
+    catch (e) {
+      if (e.fatal || ++tries > UPLOAD_TRIES) throw new Error(`upload stopped at ${pct()}% of ${mb(size)} MB: ${e.message}`);
+      await pause(1500 * tries); continue;
+    }
+    const d = j.data || {};
+    if (j.success) {
+      tries = 0;
+      if (d.done) { if (onPct) onPct(1); return d; }
+      off = +d.next; if (onPct) onPct(off / size);
+      continue;
+    }
+    if (d.fatal) throw new Error(d.message || "upload failed");
+    if (typeof d.next === "number") off = d.next;
+    if (++tries > UPLOAD_TRIES) throw new Error(`upload stopped at ${pct()}% of ${mb(size)} MB: ${d.message || "the server refused the piece"}`);
+    await pause(1200 * tries);
+  }
 }
 
 // Row → engine spec: single source for both the per-row Impose flow and the
@@ -6471,9 +6690,12 @@ function ImposeBox(P) {
           <div className="imp-hint">{dup === "simplex" ? "One side; nothing is mirrored." : `Two-sided, ${dup === "lef" ? "long" : "short"}-edge flip (${dup.toUpperCase()}): the back of every sheet is mirrored through that edge so the pieces register front to back; the slug names the edge so the Fiery job can match it.`}</div>
         </Field>
         {!isSaddle && dup !== "simplex" && (
-          <Field label="Back rotation" style={{ flex: "1 1 100%", minWidth: 0 }}>
-            <Seg value={P.backRotate} onChange={P.setBackRotate} dataAttr="data-back-rotate"
-                 options={[{ v: "auto", l: "Auto", title: "register with the front" }, { v: "0", l: "None" }, { v: "180", l: "180° (tumble)" }]} />
+          <Field label="Back of the piece" style={{ flex: "1 1 100%", minWidth: 0 }}>
+            <Seg value={String(P.backRotate)} onChange={P.setBackRotate} dataAttr="data-back-rotate"
+                 options={[{ v: "auto", l: "Head to head", title: "turn the piece over like a book page and the back reads upright — the default" },
+                           { v: "toe", l: "Head to toe", title: "turn the piece over top-to-bottom and the back reads upright — a top-fold card, a wall calendar" },
+                           { v: "0", l: "0°", title: "absolute: back cells not rotated" }, { v: "180", l: "180°", title: "absolute: back cells rotated 180°" }]} />
+            <div className="imp-hint">{String(P.backRotate) === "toe" ? "Head to toe: the back's top is at the front's bottom edge. A card that folds along its top edge opens the right way up." : String(P.backRotate) === "auto" ? "Head to head: front and back share a top edge, as a book page. For a card that folds along its TOP edge, choose Head to toe." : "An absolute turn on every back cell — what it does to head direction depends on the layout and the flip edge."}</div>
           </Field>
         )}
       </div>
@@ -6639,6 +6861,7 @@ function App() {
   const [vdpScale, setVdpScale] = useState(100);
   const [vdpBlend, setVdpBlend] = useState("multiply");
   const [vdpStripWhite, setVdpStripWhite] = useState(true);
+  const [vdpKBlack, setVdpKBlack] = useState(true);        // neutral RGB in the variable pages → black toner only
   const [vdpBusy, setVdpBusy] = useState(false);
   const [cleanBusy, setCleanBusy] = useState(false);       // sanitize-only passthrough in flight
   const [addBleedPages, setAddBleedPages] = useState({});  // per-page mode overrides {1-based page: mode}
@@ -6745,7 +6968,7 @@ function App() {
     artScale: [artScale, setArtScale], creep: [creep, setCreep], spine: [spine, setSpine], pbPart: [pbPart, setPbPart], pbGutsOrder: [pbGutsOrder, setPbGutsOrder],
     artInset: [artInset, setArtInset], streakEps: [streakEps, setStreakEps], multiMode: [multiMode, setMultiMode],
     greyPagesTxt: [greyPagesTxt, setGreyPagesTxt], splitSpreads: [splitSpreads, setSplitSpreads], artFit: [artFit, setArtFit],
-    vdpAnchor: [vdpAnchor, setVdpAnchor], vdpDx: [vdpDx, setVdpDx], vdpDy: [vdpDy, setVdpDy], vdpRot: [vdpRot, setVdpRot], vdpScale: [vdpScale, setVdpScale], vdpBlend: [vdpBlend, setVdpBlend], vdpStripWhite: [vdpStripWhite, setVdpStripWhite],
+    vdpAnchor: [vdpAnchor, setVdpAnchor], vdpDx: [vdpDx, setVdpDx], vdpDy: [vdpDy, setVdpDy], vdpRot: [vdpRot, setVdpRot], vdpScale: [vdpScale, setVdpScale], vdpBlend: [vdpBlend, setVdpBlend], vdpStripWhite: [vdpStripWhite, setVdpStripWhite], vdpKBlack: [vdpKBlack, setVdpKBlack],
     stripOverprint: [stripOverprint, setStripOverprint], fixHairlines: [fixHairlines, setFixHairlines], flattenAnnots: [flattenAnnots, setFlattenAnnots],
     slipOn: [slipOn, setSlipOn], slipWhen: [slipWhen, setSlipWhen], slipSheets: [slipSheets, setSlipSheets], slipDesign: [slipDesign, setSlipDesign],
     slipEvery: [slipEvery, setSlipEvery], slipCount: [slipCount, setSlipCount], slipTail: [slipTail, setSlipTail],
@@ -6898,7 +7121,7 @@ function App() {
   const spec = useMemo(() => ({
     calc, trimLong: +trimLong || 0, trimShort: +trimShort || 0, allowMissingFonts,
     sides: isBook ? 2 : +sides, qty: +qty || 0, sheetFlip,
-    backRotate: backRotate === "auto" ? "auto" : +backRotate,
+    backRotate: backRotate === "auto" || backRotate === "toe" ? backRotate : +backRotate,
     jobName, orderRef, itemRef, marks, foldMarks, slug: slugOn, allowBestFit,
     sheet: sheetSel, sheetLong: +sheetLong || 0, sheetShort: +sheetShort || 0, sheetMargin, sheetPortrait,
     efficient, gutter: gutterMode === "auto" ? null : +gutterMode,
@@ -6910,7 +7133,7 @@ function App() {
     forceRotated: isSaddle || isPB ? forceRotated : "auto",
     artRotate: isSaddle || isPB ? null : (artRotate === "auto" ? null : +artRotate),
     bleed: +bleedIn, multiMode: isBook ? null : (vdpOn && vdpArt ? "gang" : multiMode), addBleed, addBleedSmart, streakEps: +streakEps, artInset: +artInset || 0, artScale: +artScale || 100, creep: +creep || 0,
-    vdp: vdpOn && vdpArt && !isBook ? { front: vdpFront, back: vdpBack, anchor: vdpAnchor, dx: +vdpDx || 0, dy: +vdpDy || 0, rot: +vdpRot || 0, scale: +vdpScale || 100, blend: vdpBlend, stripWhite: vdpStripWhite, pages: vdpArt.pageCount, name: vdpArt.name } : null,
+    vdp: vdpOn && vdpArt && !isBook ? { front: vdpFront, back: vdpBack, anchor: vdpAnchor, dx: +vdpDx || 0, dy: +vdpDy || 0, rot: +vdpRot || 0, scale: +vdpScale || 100, blend: vdpBlend, stripWhite: vdpStripWhite, kBlack: vdpKBlack, pages: vdpArt.pageCount, name: vdpArt.name } : null,
     addBleedPages: Object.keys(addBleedPages).length ? addBleedPages : null,
     saddleColGaps: gapCols, saddleRowGaps: gapRows, saddleFillSheet: gapFill,
     colGaps: gapCols, rowGaps: gapRows, fillSheet: gapFill,
@@ -6938,7 +7161,7 @@ function App() {
   }), [calc, trimLong, trimShort, allowMissingFonts, sides, qty, sheetFlip, backRotate, jobName, orderRef, itemRef, marks, foldMarks, slugOn, allowBestFit,
        sheetSel, sheetLong, sheetShort, sheetMargin, sheetPortrait,
        efficient, gutterMode, offsetMode, offsetRight, offsetBottom, pattern, manualPattern, forceRotated, artRotate, bleedIn, multiMode, addBleed, addBleedSmart, streakEps, artInset, artScale, creep, addBleedPages,
-       gapCols, gapRows, gapFill, isSaddle, isBook, gridOn, gridAcross, gridDown, gridSheet, repOn, repN, sigOrder, spine, isPB, pbPart, pbGutsOrder, pbGrids, greyPagesTxt, pageSeqTxt, sheetSeqTxt, splitSpreads, artFit, stripOverprint, fixHairlines, flattenAnnots, rasterPagesTxt, heal, healSummary, slipOn, slipWhen, slipSheets, slipDesign, slipCustom, slipEvery, slipCount, slipTail, blankMode, blankList, blankEvery, blankCount, blankTail, blankPadTo, blankPadWhere, vdpOn, vdpArt, vdpFront, vdpBack, vdpAnchor, vdpDx, vdpDy, vdpRot, vdpScale, vdpBlend, vdpStripWhite]);
+       gapCols, gapRows, gapFill, isSaddle, isBook, gridOn, gridAcross, gridDown, gridSheet, repOn, repN, sigOrder, spine, isPB, pbPart, pbGutsOrder, pbGrids, greyPagesTxt, pageSeqTxt, sheetSeqTxt, splitSpreads, artFit, stripOverprint, fixHairlines, flattenAnnots, rasterPagesTxt, heal, healSummary, slipOn, slipWhen, slipSheets, slipDesign, slipCustom, slipEvery, slipCount, slipTail, blankMode, blankList, blankEvery, blankCount, blankTail, blankPadTo, blankPadWhere, vdpOn, vdpArt, vdpFront, vdpBack, vdpAnchor, vdpDx, vdpDy, vdpRot, vdpScale, vdpBlend, vdpStripWhite, vdpKBlack]);
   const debSpec = useDebounced(spec, 450);
 
   // Live layout (no artwork needed) — schematic + parity badge
@@ -7106,16 +7329,7 @@ function App() {
       const res = await sanitizePdf(art.bytes);
       const base = art.name.replace(/\.pdf$/i, "").replace(/[^\w.-]+/g, "_").slice(0, 80);
       const fname = `CLEAN_Order-${activeOrder.order_id}${activeOrder.item_id ? "-i" + activeOrder.item_id : ""}_${base}.pdf`;
-      const fd = new FormData();
-      fd.append("action", "pps_impose_upload");
-      fd.append("nonce", CFG.nonce);
-      fd.append("order_id", activeOrder.order_id);
-      fd.append("filename", fname);
-      fd.append("file", new Blob([res.bytes], { type: "application/pdf" }), fname);
-      const r = await fetch(CFG.ajaxUrl, { method: "POST", body: fd, credentials: "same-origin" });
-      if (!r.ok) throw await ajaxFail(r, "upload");
-      const j = await r.json();
-      if (!j.success) throw new Error((j.data && j.data.message) || "upload failed");
+      await uploadPdfToOrder(CFG, activeOrder.order_id, fname, res.bytes);
       setNotice(`CLEAN copy filed to order #${activeOrder.order_id}'s Drive folder as ${fname}` +
                 (res.threats.length ? ` — stripped: ${res.threats.join("; ")}` : " — no active content found."));
     } catch (e) { setError("CLEAN upload failed: " + e.message); }
@@ -7162,7 +7376,7 @@ function App() {
     setVdpBusy(true); setError("");
     try {
       const doc = await loadPdf(vdpArt.bytes, "variable data file");
-      const r = stripWhiteFills(doc, null);
+      const r = stripWhiteFills(doc, null, { white: true, kNeutral: vdpKBlack });
       const bytes = await doc.save({ useObjectStreams: false });
       dlBytes(bytes, "VDP_NOWHITE_" + sanitizeName(vdpArt.name.replace(/\.pdf$/i, "")) + ".pdf");
       setNotice(`"${vdpArt.name}": ${r.removed} white fill${r.removed === 1 ? "" : "s"} removed on ${r.pages} page${r.pages === 1 ? "" : "s"}${r.skipped ? `; ${r.skipped} page${r.skipped === 1 ? "" : "s"} with inline images left untouched` : ""}. Pages that are one opaque scan (a raster) are still opaque — FreeForm will paint them over the master; use the overlay here for those.`);
@@ -7198,6 +7412,8 @@ function App() {
         const doc = await loadPdf(bytes, f.name);
         pageCount = doc.getPageCount();
         try { det = detectTrim(doc, +bleedIn); } catch (e2) { /* detection is best-effort */ }
+        // No TrimBox and nothing better than the page size: look for the file's own crop marks (1.70).
+        try { if (slot !== "back" && det && /^exact media/.test(det.method || "")) { const mk = await detectMarksTrim(doc, bytes, +bleedIn); if (mk) det = mk; } } catch (e2) { /* best-effort */ }
         try { threats = inspectPdfThreats(doc); } catch (e3) { threats = ["threat inspection failed — treat with care"]; }
       }
       catch (e) { setError(`"${f.name}" could not be parsed as a PDF: ` + e.message); continue; }
@@ -7330,33 +7546,19 @@ function App() {
   // POST — nonce included — and the endpoint answers "Unauthorized", which is
   // the wrong diagnosis. PHP tells the tool its limit (CFG.maxUpload); check
   // here and say the real reason.
-  const overUploadLimit = bytes => CFG && CFG.maxUpload > 0 && bytes.length > CFG.maxUpload
-    ? `${(bytes.length / 1048576).toFixed(1)} MB is over the server's ${(CFG.maxUpload / 1048576).toFixed(0)} MB upload limit (PHP upload_max_filesize / post_max_size). Download it and file it to Drive by hand, or raise the limit in the hosting panel.`
-    : null;
+  const [upPct, setUpPct] = useState({});                  // per output filename: 0–100 while a large file goes up in pieces
   const sendToDrive = async (res0) => {
     if (!res0) return;
     const res = res0.preview ? await ensureFull(viewIdx) : res0;   // a preview is never filed
-    if (!res) return;
-    const over = overUploadLimit(res.bytes);
-    if (over) { setUploadState(u => ({ ...u, [res.filename]: "failed: " + over })); setError(over); return; }
     if (!res || !activeOrder) return;
     const mark = v => setUploadState(u => ({ ...u, [res.filename]: v }));
-    mark("uploading");
+    mark("uploading"); setUpPct(p => ({ ...p, [res.filename]: 0 }));
     try {
-      const fd = new FormData();
-      fd.append("action", "pps_impose_upload");
-      fd.append("nonce", CFG.nonce);
-      fd.append("order_id", activeOrder.order_id);
-      fd.append("filename", res.filename);
-      fd.append("file", new Blob([res.bytes], { type: "application/pdf" }), res.filename);
-      const r = await fetch(CFG.ajaxUrl, { method: "POST", body: fd, credentials: "same-origin" });
-      if (!r.ok) throw await ajaxFail(r, "upload");
-      const j = await r.json();
-      if (!j.success) throw new Error((j.data && j.data.message) || "upload failed");
+      await uploadPdfToOrder(CFG, activeOrder.order_id, res.filename, res.bytes, f => setUpPct(p => ({ ...p, [res.filename]: Math.floor(f * 100) })));
       mark("done");
-      setNotice(`Imposed PDF filed to the order #${activeOrder.order_id} Drive folder as ${res.filename}.`);
+      setNotice(`Imposed PDF filed to the order #${activeOrder.order_id} Drive folder as ${res.filename} (${(res.bytes.length / 1048576).toFixed(1)} MB).`);
       setRefreshKey(k => k + 1);
-    } catch (e) { mark("failed: " + e.message); }
+    } catch (e) { mark("failed: " + e.message); setError("Filing to Drive failed: " + e.message + " The file is still here — Download saves it."); }
   };
 
   // Bulk: impose + file every pending row, sequentially, headless (does not
@@ -7394,16 +7596,7 @@ function App() {
         if (appr.state === "raw") filename = filename.replace(/\.pdf$/i, "_RAW.pdf");
         if (res.flatProof) { filename = filename.replace(/\.pdf$/i, "_FLATPROOF.pdf"); advisories.push(`${label}: FLATTENED PROOF — the matched file is a rasterised copy (${res.flatProof.byProducer ? "producer " + res.flatProof.producer : "one image per page"}); filed flagged _FLATPROOF. Load the order and pick the raw upload to impose vectors.`); }
         if (res.rgbLeak) { filename = filename.replace(/\.pdf$/i, "_RGB.pdf"); advisories.push(`${label}: RGB ADDED by a pass in the tool — filed flagged _RGB.`); }
-        const fd = new FormData();
-        fd.append("action", "pps_impose_upload");
-        fd.append("nonce", CFG.nonce);
-        fd.append("order_id", row.order_id);
-        fd.append("filename", filename);
-        fd.append("file", new Blob([res.bytes], { type: "application/pdf" }), filename);
-        const up = await fetch(CFG.ajaxUrl, { method: "POST", body: fd, credentials: "same-origin" });
-        if (!up.ok) throw await ajaxFail(up, "upload");
-        const j = await up.json();
-        if (!j.success) throw new Error((j.data && j.data.message) || "upload failed");
+        await uploadPdfToOrder(CFG, row.order_id, filename, res.bytes);
       } catch (e) {
         failures.push(`${label}: ${e.message}`);
       }
@@ -7816,6 +8009,8 @@ function App() {
                 </Field>
                 <Check checked={vdpStripWhite} onChange={setVdpStripWhite} dataAttr="data-vdp-strip" label="Remove white fills from the variable pages"
                        hint="deletes the page-background rectangle a browser or Word print puts under its text, and any other pure-white fill, before the overlay. Required for Normal blend and for FreeForm; harmless under Multiply." />
+                <Check checked={vdpKBlack} onChange={setVdpKBlack} dataAttr="data-vdp-kblack" label="Black and grey in the variable pages print with black toner only"
+                       hint="a browser or Word export sets its type in RGB black, which a RIP separates into four colours — small address type then shows colour fringes. Neutral RGB (R = G = B) becomes pure K. Images are not touched." />
                 {vdpArt && (
                   <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 6 }}>
                     <button type="button" className="imp-btn sec" data-vdp-nowhite disabled={vdpBusy} onClick={downloadVdpNoWhite}>{vdpBusy ? "Working…" : "⬇ Variable file with white fills removed (for Fiery FreeForm)"}</button>
@@ -8613,7 +8808,7 @@ function App() {
                 <button className="imp-btn tb" data-download style={{ fontWeight: 700 }} disabled={busy} onClick={async () => { const r = await ensureFull(viewIdx); if (r) dlBytes(r.bytes, r.filename); }}>{viewRes.preview ? "⬇ Impose all & download" : `⬇ Download ${viewRes.filename}`}</button>
                 {CFG && activeOrder && (
                   <button className="imp-btn tb" disabled={uploadState[viewRes.filename] === "uploading" || uploadState[viewRes.filename] === "done"} onClick={() => sendToDrive(viewRes)}>
-                    {uploadState[viewRes.filename] === "uploading" ? "Uploading…" : uploadState[viewRes.filename] === "done" ? "✓ Filed to Drive" : "📁 Send to order's Drive folder"}
+                    {uploadState[viewRes.filename] === "uploading" ? `Uploading… ${upPct[viewRes.filename] || 0}%` : uploadState[viewRes.filename] === "done" ? "✓ Filed to Drive" : "📁 Send to order's Drive folder"}
                   </button>
                 )}
                 <span style={{ fontSize: 11, color: viewRes.fontsMissing && viewRes.fontsMissing.length ? "var(--bp-red)" : "var(--bp-faint)" }}>{viewRes.preview ? "preview" : `${(viewRes.bytes.length / 1048576).toFixed(2)} MB`} · {viewRes.fontsMissing && viewRes.fontsMissing.length ? "FONT OVERRIDE" : "preflight passed"}</span>
@@ -8779,7 +8974,7 @@ function App() {
                 <span className="k">File</span><span className="v mono">{viewRes.filename}</span>
                 <span className="k">Size</span><span className="v">{viewRes.preview ? "preview — impose all to file" : `${(viewRes.bytes.length / 1048576).toFixed(2)} MB`}</span>
                 <span className="k">Flags</span><span className="v">{outFlags.length ? outFlags.map(f => <span key={f} className="imp-badge err" style={{ marginRight: 4 }}>{f}</span>) : <span className="imp-badge ok">none</span>}</span>
-                {CFG && activeOrder && <><span className="k">Drive</span><span className="v">{uploadState[viewRes.filename] === "done" ? "filed to the order folder" : uploadState[viewRes.filename] === "uploading" ? "uploading…" : String(uploadState[viewRes.filename] || "").startsWith("failed") ? uploadState[viewRes.filename] : "not filed yet"}</span></>}
+                {CFG && activeOrder && <><span className="k">Drive</span><span className="v">{uploadState[viewRes.filename] === "done" ? "filed to the order folder" : uploadState[viewRes.filename] === "uploading" ? `uploading… ${upPct[viewRes.filename] || 0}%` : String(uploadState[viewRes.filename] || "").startsWith("failed") ? uploadState[viewRes.filename] : "not filed yet"}</span></>}
               </div>
             ) : <div className="imp-empty">The output filename, its size and every flag it carries appear here once a run finishes.</div>}
           </div>
