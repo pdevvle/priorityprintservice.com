@@ -293,7 +293,7 @@
 </style>
 </head>
 <body>
-<div class="imp-build">BUILD 2026-11-30 12:00 UTC · IMPOSE-V1.70</div>
+<div class="imp-build">BUILD 2026-11-30 18:00 UTC · IMPOSE-V1.71</div>
 <div id="pps-impose-root"></div>
 <script type="text/babel">
 // PRIORITY PRINT SERVICE — Auto-Imposition Tool v1
@@ -4611,9 +4611,15 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
     if (isBookCalc(spec.calc)) throw new Error("Variable data overlay is for flats and stickers — a booklet's pages already come from one reading-order file.");
     if (Array.isArray(gangFiles) && gangFiles.length >= 2) throw new Error("Variable data and a gang combo cannot run together — remove the gang files or switch variable data off.");
     await progress("Loading the variable data file", 0.07);
-    const r = await vdpMergeBytes(artBytes, backBytes, spec.vdp.bytes, spec, vdpPreviewCap(spec));
+    // The master is under every record by construction (step and repeat); the
+    // RECORDS go down in the style chosen for them (1.71): gang = Unique,
+    // stack = Unique-Collate Cut, each = one sheet per record.
+    const vMode = vdpModeOf(spec);
+    const r = await vdpMergeBytes(artBytes, backBytes, spec.vdp.bytes, spec, total => vdpPlanRecords(spec, total));
     artBytes = r.bytes; backBytes = null;
-    spec = { ...spec, multiMode: "gang", sides: r.twoSided ? 2 : 1, vdpSlug: r.slug, heal: spec.heal && spec.heal.F ? null : spec.heal,
+    spec = { ...spec, multiMode: vMode, sides: r.twoSided ? 2 : 1, vdpSlug: r.slug + (vMode === "stack" ? " cut&stack" : vMode === "each" ? " one sheet each" : ""),
+             heal: spec.heal && spec.heal.F ? null : spec.heal,
+             vdpPlan: r.capped ? { total: r.total, recs: r.recs } : null,   // preview: which records the merged source holds
              vdp: { ...spec.vdp, bytes: null } };          // merged: nothing downstream needs the variable file's bytes again
     pre.push(...r.notes);
     fontsMissing.push(...r.fontsMissing.filter(x => !fontsMissing.includes(x)));
@@ -4682,14 +4688,9 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
     try {
       const empties = await emptySides(p.bytes);
       if (vdpInfo) {
-        p.vdp = { pieces: vdpInfo.total, shown: vdpInfo.pieces, twoSided: vdpInfo.twoSided };
-        // The merge was capped for the preview, so the core saw a short run:
-        // the sheet total must speak for all the records.
-        if (vdpInfo.capped && p.layout && p.layout.imp) {
-          const perSet = Math.ceil(vdpInfo.total / p.layout.imp);
-          p.preview = { shown: p.preview ? p.preview.shown : Math.ceil(vdpInfo.pieces / p.layout.imp), total: perSet };
-          p.sheetsPerSet = perSet;
-        }
+        // The core plans from the full record count (spec.vdpPlan), so its
+        // sheet totals and preview figures already speak for every record.
+        p.vdp = { pieces: vdpInfo.total, shown: vdpInfo.pieces, twoSided: vdpInfo.twoSided, mode: spec.multiMode };
       }
       p.sheetsImposed = p.preview ? p.preview.total : Math.ceil(empties.total / (duplex ? 2 : 1));   // before any sheet sequence / slipsheets
       if (empties.total > 0 && empties.empty.length === empties.total && srcInk !== null && srcInk <= 0.002) {
@@ -4874,12 +4875,28 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
   const imp = layout.imp;
   // sheets per collated set: gang/stack pack pieces into cells; "each" gives
   // every piece its own full step-and-repeat sheet (own run quantity).
-  const D = mode === "repeat" || mode === "combo" ? 1 : mode === "each" ? pieces.length : Math.ceil(pieces.length / imp);
+  // Variable data preview (1.71): the merged source holds only the records the
+  // previewed sheets need (spec.vdpPlan.recs, real record indices); the PLAN —
+  // sheets per set, which record sits in which cell — is always the full job's.
+  const vplan = spec.vdpPlan && Array.isArray(spec.vdpPlan.recs) && mode !== "repeat" && mode !== "combo" ? spec.vdpPlan : null;
+  const nP = vplan ? vplan.total : pieces.length;
+  const planAt = vplan ? new Map(vplan.recs.map((r, j) => [r, j])) : null;
+  const pieceOf = i => {
+    if (i >= nP) return null;
+    if (!planAt) return pieces[i];
+    if (!planAt.has(i) || !pieces[planAt.get(i)]) throw new Error(`The preview could not be planned for this layout (record ${i + 1} was not prepared) — press "Impose all" to build the whole run.`);
+    return pieces[planAt.get(i)];
+  };
+  const D = mode === "repeat" || mode === "combo" ? 1 : mode === "each" ? nP : Math.ceil(nP / imp);
   if (mode === "each") {
-    warnings.push(`${pieces.length} piece(s), one full ${imp}-up sheet each — print each sheet's own quantity.`);
+    warnings.push(`${nP} piece(s), one full ${imp}-up sheet each — print each sheet's own quantity.`);
   } else if (mode !== "repeat") {
-    const blanks = D * imp - pieces.length;
-    warnings.push(`${pieces.length} collated piece(s) ${mode === "gang" ? "ganged in page order" : "distributed cut-&-stack (piles collate after cutting)"} across ${D} sheet${D === 1 ? "" : "s"}${blanks ? ` — ${blanks} leftover cell(s) stay blank` : ""}.`);
+    const blanks = D * imp - nP;
+    warnings.push(`${nP} collated piece(s) ${mode === "gang" ? "ganged in page order" : "distributed cut-&-stack (piles collate after cutting)"} across ${D} sheet${D === 1 ? "" : "s"}${blanks ? ` — ${blanks} leftover cell(s) stay blank` : ""}.`);
+    if (mode === "stack" && spec.vdpSlug && D > 1) {
+      const used = Math.ceil(nP / D);                       // piles that hold records
+      warnings.push(`CUT & STACK of the records: ${used} pile${used === 1 ? "" : "s"} of ${D} — pile 1 (top-left cell) is records 1–${Math.min(D, nP)}${used > 1 ? `, pile 2 is ${D + 1}–${Math.min(2 * D, nP)}` : ""}${used > 2 ? `, … pile ${used} ends at ${nP}` : ""}. Piles run across the top row first, then the next row; cut the whole lift and stack the piles in that order for record order. The master is the same under every record.${used < imp ? ` ${imp - used} of the ${imp} cells stay empty on every sheet — fewer records than a full lift needs; a smaller grid wastes less.` : ""}`);
+    }
   }
 
   const cellLandscape = layout.cellW >= layout.cellH;
@@ -4889,7 +4906,7 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
   const sheets = spec.qty
     ? (mode === "repeat" ? Math.ceil(spec.qty / imp)
       : mode === "combo" ? spec.qty
-      : mode === "each" ? pieces.length * Math.ceil(spec.qty / imp)
+      : mode === "each" ? nP * Math.ceil(spec.qty / imp)
       : spec.qty * D)
     : (mode === "repeat" || mode === "combo" ? null : D);
   const dateStr = new Date().toISOString().slice(0, 10);
@@ -4982,9 +4999,9 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
   const pieceAt = (s, slot) => {
     if (mode === "repeat") return pieces[0];
     if (mode === "combo") return slot < pieces.length ? pieces[slot] : null; // contiguous blocks per file, reading order
-    if (mode === "each") return pieces[s];
+    if (mode === "each") return pieceOf(s);
     const idx = mode === "gang" ? s * imp + slot : slot * D + s;
-    return idx < pieces.length ? pieces[idx] : null;
+    return pieceOf(idx);
   };
 
   const pageLabels = [];
@@ -5047,7 +5064,7 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
     if (b0) sideReports.push({ side: "BACK", rot: b0.rot, cellRotate: b0.cellRotate, scale: b0.scale, hasBleed: b0.hasBleed, synth: b0.synth });
   }
   if (mode === "combo") sideReports.push({ side: "COMBO", pieces: pieces.length, sheetsPerSet: 1, modeName: "gang combo", alloc: gang.map((g, i) => `${g.name} ×${gangAlloc[i]}`).join(" · ") });
-  else if (mode !== "repeat") sideReports.push({ side: "COLLATED", pieces: pieces.length, sheetsPerSet: D, modeName: mode });
+  else if (mode !== "repeat") sideReports.push({ side: "COLLATED", pieces: nP, sheetsPerSet: D, modeName: mode });
 
   await carryGroups(out, [...embedCache.values()]);
   if (ocPending.length) {
@@ -5076,7 +5093,7 @@ async function imposeCore(artBytes, backBytes, spec, gangFiles) {
   if (!layout.mismatch && !layout.efficient && !layout.manualGrid && !layout.unpriced && layout.imp !== Math.round(layout.pricedImp)) issues.push(`placed ${layout.imp}-up ≠ priced ${layout.pricedImp}-up`);
   if (issues.length) throw new Error("Preflight FAILED: " + issues.join("; "));
 
-  return { bytes, layout, warnings, sheets, sideReports, pageLabels, pieces: pieces.length, sheetsPerSet: D,
+  return { bytes, layout, warnings, sheets, sideReports, pageLabels, pieces: nP, sheetsPerSet: D,
            preview: Dlim < D ? { shown: Dlim, total: D } : null };
 }
 
@@ -5344,7 +5361,49 @@ function stripWhiteFills(doc, pageNos, opts) {
   }
   return { removed, pages: touched, skipped, kOps };
 }
-// How many records a preview run needs: previewSheets × the cells per sheet.
+// How the RECORDS go onto the sheet (1.71). The master repeats under every
+// record whatever this says; "repeat" is not a record style, so it reads gang.
+const VDP_STYLES = [
+  { v: "gang", l: "Unique" },
+  { v: "stack", l: "Unique-Collate Cut" },
+  { v: "each", l: "Each record its own sheet" },
+];
+function vdpModeOf(spec) { return ["gang", "stack", "each"].includes(spec && spec.multiMode) ? spec.multiMode : "gang"; }
+function vdpSheetsPerSet(mode, pieces, imp) { return mode === "each" ? pieces : Math.ceil(pieces / Math.max(1, imp)); }
+// What the chosen style does with THIS job's numbers — one sentence, shared by
+// the Imposition box and the Variable data section.
+function vdpLayoutHint(mode, pieces, imp) {
+  imp = Math.max(1, imp || 1);
+  if (!(pieces >= 1)) return mode === "stack" ? "records run down the piles — cut the lift and stack the piles: record order." : mode === "each" ? "one sheet per record, the record in every cell." : "records fill each sheet in reading order.";
+  const D = vdpSheetsPerSet(mode, pieces, imp);
+  if (mode === "each") return `One sheet per record, the same record in ${imp === 1 ? "its cell" : `all ${imp} cells`} — ${D} sheet${D === 1 ? "" : "s"}.`;
+  if (mode === "stack") return imp === 1 ? `1-up: one record per sheet, in order — ${D} sheets (the same as Unique).`
+    : (() => {
+        const used = Math.ceil(pieces / D);                 // piles that hold records; the rest of the cells stay empty
+        return `${used} pile${used === 1 ? "" : "s"} of ${D}: pile 1 = records 1–${Math.min(D, pieces)}${used > 1 ? `, pile 2 = ${D + 1}–${Math.min(2 * D, pieces)}` : ""}${used > 2 ? ` … pile ${used} ends at ${pieces}` : ""}. Cut the lift, stack the piles in reading order: records 1–${pieces} in sequence. ${D} sheet${D === 1 ? "" : "s"}${used < imp ? `; ${imp - used} of the ${imp} cells stay empty (fewer records than a full lift)` : ""}.`;
+      })();
+  return `Sheet 1 = records 1–${Math.min(imp, pieces)}${D > 1 ? `, sheet 2 = ${imp + 1}–${Math.min(2 * imp, pieces)}` : ""}${D > 2 ? " …" : ""} — ${D} sheet${D === 1 ? "" : "s"}; each sheet cuts to ${imp} consecutive record${imp === 1 ? "" : "s"}.`;
+}
+// Which records a run has to merge. Null = all of them. A preview needs only
+// the records that land on its first sheets — and for cut & stack those are
+// NOT the first few: sheet s holds record slot·D + s in every pile. A page
+// sequence or blank-page rule renumbers the merged source, so then the whole
+// set is merged and the core's own preview cap does the limiting.
+function vdpPlanRecords(spec, total) {
+  const n = +spec.previewSheets; if (!(n >= 1)) return null;
+  if (spec.pageSeq || (spec.blankPages && spec.blankPages.mode && spec.blankPages.mode !== "off")) return null;
+  let imp = 8;
+  try { imp = computeLayout(spec.calc, +spec.trimLong, +spec.trimShort, layoutOpts(spec)).imp || 1; } catch (e) { /* the core reports the layout error */ }
+  const mode = vdpModeOf(spec), S = Math.max(1, Math.floor(n));
+  const D = vdpSheetsPerSet(mode, total, imp);
+  const recs = new Set();
+  for (let s = 0; s < Math.min(S, D); s++) {
+    if (mode === "each") { recs.add(s); continue; }
+    for (let slot = 0; slot < imp; slot++) { const i = mode === "gang" ? s * imp + slot : slot * D + s; if (i < total) recs.add(i); }
+  }
+  return recs.size < total ? [...recs].sort((a, b) => a - b) : null;
+}
+// Kept for callers that only want the count (tests, console).
 function vdpPreviewCap(spec) {
   const n = +spec.previewSheets; if (!(n >= 1)) return null;
   try { const L = computeLayout(spec.calc, +spec.trimLong, +spec.trimShort, layoutOpts(spec)); return Math.max(1, Math.floor(n)) * (L.imp || 1); }
@@ -5352,7 +5411,9 @@ function vdpPreviewCap(spec) {
 }
 // Master (+ back) + variable file → one merged source, pages in record order
 // (front, [back], front, [back] …). Returns bytes and what was done.
-async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, maxPieces) {
+// `pick` says which records: nothing = all; a number = the first N; an array
+// of record indices; or a function (record count) → one of those (1.71).
+async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
   const v = spec.vdp || {};
   const mdoc = await loadPdf(masterBytes, "master");
   const bdoc = backBytes ? await loadPdf(backBytes, "master back") : null;
@@ -5384,7 +5445,11 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, maxPieces) 
   const sc = Math.min(4, Math.max(0.1, (+v.scale || 100) / 100));
   const dx = (+v.dx || 0) * 72, dy = (+v.dy || 0) * 72;
   const blend = v.blend === "normal" ? PL.BlendMode.Normal : PL.BlendMode.Multiply;
-  const n = Math.min(rc.pieces, maxPieces || rc.pieces);
+  if (typeof pick === "function") pick = pick(rc.pieces);
+  const recs = Array.isArray(pick) ? [...new Set(pick.map(x => Math.floor(+x)).filter(x => x >= 0 && x < rc.pieces))].sort((a, b) => a - b)
+    : Array.from({ length: Math.min(rc.pieces, +pick >= 1 ? Math.floor(+pick) : rc.pieces) }, (_, i) => i);
+  const n = recs.length;
+  const firstRun = recs.every((r, j) => r === j);        // the first n records, as every build before 1.71 merged
   const cache = new Map();
   const ov = async pno => {
     if (!cache.has(pno)) { const pg = vdoc.getPage(pno - 1); cache.set(pno, { form: await embedPageBox(out, pg, `variable page ${pno}`), box: pageBox(pg) }); }
@@ -5408,8 +5473,9 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, maxPieces) 
     }
     try { const a = mpage.getRotation().angle; if (a) pg.setRotation(PL.degrees(a)); } catch (e) {}
   };
-  for (let i = 0; i < n; i++) {
-    if (i % 4 === 0) await progress(`Merging variable data — record ${i + 1} of ${n}`, 0.08 + 0.1 * i / n);
+  for (let k = 0; k < n; k++) {
+    const i = recs[k];
+    if (k % 4 === 0) await progress(`Merging variable data — record ${k + 1} of ${n}`, 0.08 + 0.1 * k / n);
     const sides = twoSided ? [[mF, mFront, fBox, rc.front[i]], [mB, mBack, bBox, rc.back.length ? rc.back[i] : 0]] : [[mF, mFront, fBox, rc.front[i]]];
     for (const [form, mpage, mbox, pno] of sides) {
       const pg = out.addPage([mbox.w, mbox.h]);
@@ -5446,9 +5512,9 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, maxPieces) 
     + (stripped && stripped.kOps ? ` Neutral RGB set to black-only (DeviceGray): ${stripped.kOps} colour operator${stripped.kOps === 1 ? "" : "s"} — black type prints with black toner alone.` : "")
     + (ocHidden ? ` ${ocHidden} hidden layer${ocHidden === 1 ? "" : "s"} kept hidden.` : "")
     + (unusedMaster > 0 ? ` Master pages ${twoSided && !bdoc ? 3 : 2}–${mdoc.getPageCount()} are not used.` : "")
-    + (n < rc.pieces ? ` Preview: the first ${n} records merged.` : ""));
+    + (n < rc.pieces ? (firstRun ? ` Preview: the first ${n} records merged.` : ` Preview: ${n} records merged — the ones on the previewed sheets (${d(recs.map(x => x + 1))}).`) : ""));
   let rgb = { images: 0, ops: 0 }; try { rgb = rgbCensus(vdoc); } catch (e) { rgb = { images: 0, ops: 0, unknown: true }; }
-  return { bytes, pieces: n, total: rc.pieces, capped: n < rc.pieces, twoSided, notes, fontsMissing, stripped, rgb, slug: `VDP ${rc.pieces} records${blend === PL.BlendMode.Multiply ? " multiply" : ""}` };
+  return { bytes, pieces: n, total: rc.pieces, capped: n < rc.pieces, recs, twoSided, notes, fontsMissing, stripped, rgb, slug: `VDP ${rc.pieces} records${blend === PL.BlendMode.Multiply ? " multiply" : ""}` };
 }
 
 // ── Approval binding ─────────────────────────────────────────────
@@ -5644,7 +5710,7 @@ function imposedFilename(spec, layout) {
 }
 
 // Engine surface for headless tests / console debugging
-window.__ppsImpose = { parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, stripWhiteFills, uploadPdfToOrder, marksTrimCandidates, confirmCropMarks, detectMarksTrim };
+window.__ppsImpose = { parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, vdpPlanRecords, vdpLayoutHint, vdpSheetsPerSet, vdpModeOf, stripWhiteFills, uploadPdfToOrder, marksTrimCandidates, confirmCropMarks, detectMarksTrim };
 
 // ═══════════════════════════════════════════════════════════════
 // UI
@@ -6616,9 +6682,16 @@ function ImposeBox(P) {
           ? <Seg value={isPB ? "perfect" : "saddle"} onChange={() => {}} dataAttr="data-multi-mode"
                  options={[{ v: "saddle", l: "Saddle stitch", disabled: !isSaddle }, { v: "perfect", l: "Perfect bound", disabled: !isPB }]} />
           : P.vdpOn
-          ? <Seg value="gang" onChange={() => {}} dataAttr="data-multi-mode" options={MM.map(o => ({ ...o, disabled: true }))} />
+          ? <div data-vdp-styles>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                <span className="imp-pill ok" data-master-style="repeat">Master · Repeat</span>
+                <span style={{ fontSize: 11.5, color: "var(--bp-dim)" }}>the master is stepped under every record</span>
+              </div>
+              <div style={{ fontSize: 11, fontWeight: 600, color: "var(--bp-dim)", margin: "2px 0 4px" }}>Variable records</div>
+              <Seg value={P.vdpLayout} onChange={P.setVdpLayout} dataAttr="data-multi-mode" options={VDP_STYLES} />
+            </div>
           : <Seg value={P.multiMode} onChange={P.setMultiMode} dataAttr="data-multi-mode" options={MM} />}
-        <div className="imp-hint">{P.vdpOn ? "Variable data is on: one record per piece, ganged in order (Unique). Switch it off in the Variable data section to choose another style." : isBook ? (isPB ? "Cover and book block are two press jobs; the Perfect bound section below sets the spine and how the leaves go down." : "Pages paginate into printer-spread signatures; the Saddle stitch section below sets how signatures go onto the sheet.")
+        <div className="imp-hint" data-style-hint>{P.vdpOn ? vdpLayoutHint(P.vdpLayout, P.vdpPieces, L ? L.imp : 1) : isBook ? (isPB ? "Cover and book block are two press jobs; the Perfect bound section below sets the spine and how the leaves go down." : "Pages paginate into printer-spread signatures; the Saddle stitch section below sets how signatures go onto the sheet.")
                                         : (MM.find(o => o.v === P.multiMode) || MM[0]).d + (P.art && P.art.pageCount > 1 ? ` This file has ${P.art.pageCount} pages.` : "")}</div>
       </Field>
 
@@ -6875,6 +6948,7 @@ function App() {
   const [vdpScale, setVdpScale] = useState(100);
   const [vdpBlend, setVdpBlend] = useState("multiply");
   const [vdpStripWhite, setVdpStripWhite] = useState(true);
+  const [vdpLayout, setVdpLayout] = useState("gang");      // how the RECORDS go down: gang (Unique) · stack (Unique-Collate Cut) · each — the master repeats under all of them (1.71)
   const [vdpKBlack, setVdpKBlack] = useState(true);        // neutral RGB in the variable pages → black toner only
   const [vdpBusy, setVdpBusy] = useState(false);
   const [cleanBusy, setCleanBusy] = useState(false);       // sanitize-only passthrough in flight
@@ -6982,7 +7056,7 @@ function App() {
     artScale: [artScale, setArtScale], creep: [creep, setCreep], spine: [spine, setSpine], pbPart: [pbPart, setPbPart], pbGutsOrder: [pbGutsOrder, setPbGutsOrder],
     artInset: [artInset, setArtInset], streakEps: [streakEps, setStreakEps], multiMode: [multiMode, setMultiMode],
     greyPagesTxt: [greyPagesTxt, setGreyPagesTxt], splitSpreads: [splitSpreads, setSplitSpreads], artFit: [artFit, setArtFit],
-    vdpAnchor: [vdpAnchor, setVdpAnchor], vdpDx: [vdpDx, setVdpDx], vdpDy: [vdpDy, setVdpDy], vdpRot: [vdpRot, setVdpRot], vdpScale: [vdpScale, setVdpScale], vdpBlend: [vdpBlend, setVdpBlend], vdpStripWhite: [vdpStripWhite, setVdpStripWhite], vdpKBlack: [vdpKBlack, setVdpKBlack],
+    vdpAnchor: [vdpAnchor, setVdpAnchor], vdpDx: [vdpDx, setVdpDx], vdpDy: [vdpDy, setVdpDy], vdpRot: [vdpRot, setVdpRot], vdpScale: [vdpScale, setVdpScale], vdpBlend: [vdpBlend, setVdpBlend], vdpStripWhite: [vdpStripWhite, setVdpStripWhite], vdpKBlack: [vdpKBlack, setVdpKBlack], vdpLayout: [vdpLayout, setVdpLayout],
     stripOverprint: [stripOverprint, setStripOverprint], fixHairlines: [fixHairlines, setFixHairlines], flattenAnnots: [flattenAnnots, setFlattenAnnots],
     slipOn: [slipOn, setSlipOn], slipWhen: [slipWhen, setSlipWhen], slipSheets: [slipSheets, setSlipSheets], slipDesign: [slipDesign, setSlipDesign],
     slipEvery: [slipEvery, setSlipEvery], slipCount: [slipCount, setSlipCount], slipTail: [slipTail, setSlipTail],
@@ -7146,7 +7220,7 @@ function App() {
     // tri-state, and a stale tri-state can never leak into a flat job.
     forceRotated: isSaddle || isPB ? forceRotated : "auto",
     artRotate: isSaddle || isPB ? null : (artRotate === "auto" ? null : +artRotate),
-    bleed: +bleedIn, multiMode: isBook ? null : (vdpOn && vdpArt ? "gang" : multiMode), addBleed, addBleedSmart, streakEps: +streakEps, artInset: +artInset || 0, artScale: +artScale || 100, creep: +creep || 0,
+    bleed: +bleedIn, multiMode: isBook ? null : (vdpOn && vdpArt ? (["gang", "stack", "each"].includes(vdpLayout) ? vdpLayout : "gang") : multiMode), addBleed, addBleedSmart, streakEps: +streakEps, artInset: +artInset || 0, artScale: +artScale || 100, creep: +creep || 0,
     vdp: vdpOn && vdpArt && !isBook ? { front: vdpFront, back: vdpBack, anchor: vdpAnchor, dx: +vdpDx || 0, dy: +vdpDy || 0, rot: +vdpRot || 0, scale: +vdpScale || 100, blend: vdpBlend, stripWhite: vdpStripWhite, kBlack: vdpKBlack, pages: vdpArt.pageCount, name: vdpArt.name } : null,
     addBleedPages: Object.keys(addBleedPages).length ? addBleedPages : null,
     saddleColGaps: gapCols, saddleRowGaps: gapRows, saddleFillSheet: gapFill,
@@ -7175,7 +7249,7 @@ function App() {
   }), [calc, trimLong, trimShort, allowMissingFonts, sides, qty, sheetFlip, backRotate, jobName, orderRef, itemRef, marks, foldMarks, slugOn, allowBestFit,
        sheetSel, sheetLong, sheetShort, sheetMargin, sheetPortrait,
        efficient, gutterMode, offsetMode, offsetRight, offsetBottom, pattern, manualPattern, forceRotated, artRotate, bleedIn, multiMode, addBleed, addBleedSmart, streakEps, artInset, artScale, creep, addBleedPages,
-       gapCols, gapRows, gapFill, isSaddle, isBook, gridOn, gridAcross, gridDown, gridSheet, repOn, repN, sigOrder, spine, isPB, pbPart, pbGutsOrder, pbGrids, greyPagesTxt, pageSeqTxt, sheetSeqTxt, splitSpreads, artFit, stripOverprint, fixHairlines, flattenAnnots, rasterPagesTxt, heal, healSummary, slipOn, slipWhen, slipSheets, slipDesign, slipCustom, slipEvery, slipCount, slipTail, blankMode, blankList, blankEvery, blankCount, blankTail, blankPadTo, blankPadWhere, vdpOn, vdpArt, vdpFront, vdpBack, vdpAnchor, vdpDx, vdpDy, vdpRot, vdpScale, vdpBlend, vdpStripWhite, vdpKBlack]);
+       gapCols, gapRows, gapFill, isSaddle, isBook, gridOn, gridAcross, gridDown, gridSheet, repOn, repN, sigOrder, spine, isPB, pbPart, pbGutsOrder, pbGrids, greyPagesTxt, pageSeqTxt, sheetSeqTxt, splitSpreads, artFit, stripOverprint, fixHairlines, flattenAnnots, rasterPagesTxt, heal, healSummary, slipOn, slipWhen, slipSheets, slipDesign, slipCustom, slipEvery, slipCount, slipTail, blankMode, blankList, blankEvery, blankCount, blankTail, blankPadTo, blankPadWhere, vdpOn, vdpArt, vdpFront, vdpBack, vdpAnchor, vdpDx, vdpDy, vdpRot, vdpScale, vdpBlend, vdpStripWhite, vdpKBlack, vdpLayout]);
   const debSpec = useDebounced(spec, 450);
 
   // Live layout (no artwork needed) — schematic + parity badge
@@ -7378,8 +7452,11 @@ function App() {
       setVdpOn(true);
       if (two) { setVdpFront("odd"); setVdpBack("even"); if (+sides !== 2) setSides(2); } else { setVdpFront("all"); setVdpBack("none"); }
       if (+qty !== 1) setQty(1);                              // one of each record; Quantity now means sets
+      // A collating style already chosen on the box was meant for the records (1.71).
+      const carry = multiMode === "stack" || multiMode === "each";
+      if (carry) setVdpLayout(multiMode);
       setSecOpen(o => ({ ...o, vdp: true }));
-      setNotice(`Variable data "${f.name}": ${pageCount} page${pageCount === 1 ? "" : "s"} → ${two ? `${pageCount / 2} records, odd pages on the front and even pages on the back` : `${pageCount} records, one page each`}. Layout style is Unique (one record per piece, in order) while variable data is on; Quantity is now sets of all records — set to 1 (one mailing).`);
+      setNotice(`Variable data "${f.name}": ${pageCount} page${pageCount === 1 ? "" : "s"} → ${two ? `${pageCount / 2} records, odd pages on the front and even pages on the back` : `${pageCount} records, one page each`}. The master repeats under every record (step and repeat); how the records go down${carry ? ` — ${multiMode === "stack" ? "Unique-Collate Cut" : "one sheet each"}, carried from Layout style —` : ""} is set under Layout style on the Imposition box or in the Variable data section: Unique · Unique-Collate Cut · one sheet each. Quantity is now sets of all records — set to 1 (one mailing).`);
     } catch (e) { setError(`Variable data file "${f.name}": ${e.message}`); }
   };
   // The variable file alone with its white fills removed — for a FreeForm
@@ -7656,7 +7733,7 @@ function App() {
   const vdpCount = vdpOn && vdpArt && !isBook ? vdpRecordCount(vdpFront, vdpBack, vdpArt.pageCount) : null;
   const sheetSummary = lay ? (lay.booklet
     ? `${lay.sheet.label} · spreads ${lay.across} × ${lay.down}${lay.rotated ? " (rot)" : ""} = ${lay.booklet.spreadsPerSide}/side · gutter ${lay.gutter}″`
-    : `${lay.sheet.label} · grid ${lay.across} × ${lay.down}${lay.rotated ? " (rot)" : ""} = ${lay.imp}-up · gutter ${lay.gutter}″${vdpCount && !vdpCount.errors.length ? ` · ${Math.ceil(vdpCount.pieces / lay.imp)} sheets per set of ${vdpCount.pieces} records${spec.qty > 1 ? ` × ${spec.qty} sets = ${Math.ceil(vdpCount.pieces / lay.imp) * spec.qty}` : ""}` : spec.qty > 0 ? ` · ${Math.ceil(spec.qty / lay.imp)} sheets` : ""}`) : "";
+    : `${lay.sheet.label} · grid ${lay.across} × ${lay.down}${lay.rotated ? " (rot)" : ""} = ${lay.imp}-up · gutter ${lay.gutter}″${vdpCount && !vdpCount.errors.length ? ` · ${vdpSheetsPerSet(vdpLayout, vdpCount.pieces, lay.imp)} sheets per set of ${vdpCount.pieces} records${vdpLayout === "stack" ? " · cut & stack" : vdpLayout === "each" ? " · one sheet each" : ""}${spec.qty > 1 ? (vdpLayout === "each" ? ` × ${Math.ceil(spec.qty / lay.imp)} for ${spec.qty} of each = ${vdpCount.pieces * Math.ceil(spec.qty / lay.imp)}` : ` × ${spec.qty} sets = ${vdpSheetsPerSet(vdpLayout, vdpCount.pieces, lay.imp) * spec.qty}`) : ""}` : spec.qty > 0 ? ` · ${Math.ceil(spec.qty / lay.imp)} sheets` : ""}`) : "";
   const showProduct = isPB || !isSaddle;
   const fitCount = 2;
 
@@ -7730,7 +7807,7 @@ function App() {
   const SUM = {
     job: `${calcLabel} · ${trimLong}×${trimShort}″ · qty ${qty}${jobName ? ` · ${jobName}` : ""}${orderRef ? ` · #${orderRef}` : ""}`,
     artwork: art ? `${art.name} · ${art.pageCount} p${backArt ? ` + back ${backArt.name}` : ""}${gangFiles.length >= 2 ? ` · gang ×${gangFiles.length}` : ""} · ${artFit}${healSummary ? " · retouched" : ""}` : "no file yet — drop one in the job strip",
-    vdp: vdpOn ? (vdpArt ? `${vdpArt.name} · ${vdpCount && !vdpCount.errors.length ? vdpCount.pieces + " records" : "check the page rules"} · ${vdpBlend} · ${vdpAnchor}${+vdpRot ? ` · ${vdpRot}°` : ""}` : "on — drop the variable data file") : "off",
+    vdp: vdpOn ? (vdpArt ? `${vdpArt.name} · ${vdpCount && !vdpCount.errors.length ? vdpCount.pieces + " records" : "check the page rules"} · ${vdpLayout === "stack" ? "collate cut" : vdpLayout === "each" ? "one sheet each" : "unique"} · ${vdpBlend} · ${vdpAnchor}${+vdpRot ? ` · ${vdpRot}°` : ""}` : "on — drop the variable data file") : "off",
     sheet: `${sheetSel === "auto" ? "auto (13×19, then 13×27.5)" : sheetSel === "custom" ? `${sheetLong}×${sheetShort}″ custom` : sheetSel}${sheetPortrait ? " · portrait" : ""} · margin ${sheetMargin === "" ? SHEET_MARGIN : sheetMargin}″`,
     layout: `${(gapCols || gapRows) ? "per-gap gutters" : "uniform gutters"}${gapFill ? " · fill full sheet" : ""}${efficient ? " · efficient 13×27.5" : ""}${isPB ? ` · per half (${pbGridPart})` : ""}`,
     book: isPB ? `${pbPart === "both" ? "cover + guts" : pbPart} · spine ${spine}″ · leaves ${pbGutsOrder}` : `signatures ${sigOrder === "repeat" ? "step and repeat" : sigOrder === "gang" ? "ganged" : "cut & stack"}${repOn ? ` ×${repN}` : ""}${+creep ? ` · creep ${creep}″` : ""}`,
@@ -7859,7 +7936,7 @@ function App() {
           )}
 
           <ImposeBox isSaddle={isSaddle} isPB={isPB} isBook={isBook} calc={calc} lay={lay} panelLay={GA.panelLay} part={GA.part} G={GA.G} setG={GA.setG} C={GAC}
-                     art={art} spec={spec} parityBadge={parityBadge} layoutError={layoutInfo.error} vdpOn={!!(vdpOn && vdpArt && !isBook)}
+                     art={art} spec={spec} parityBadge={parityBadge} layoutError={layoutInfo.error} vdpOn={!!(vdpOn && vdpArt && !isBook)} vdpLayout={vdpLayout} setVdpLayout={setVdpLayout} vdpPieces={vdpCount && !vdpCount.errors.length ? vdpCount.pieces : 0}
                      pricedImp={GA.panelLay && GA.panelLay.pricedImp ? Math.round(GA.panelLay.pricedImp) : 0}
                      trimLong={trimLong} trimShort={trimShort}
                      multiMode={multiMode} setMultiMode={setMultiMode} artRotate={artRotate} setArtRotate={setArtRotate}
@@ -7997,7 +8074,15 @@ function App() {
                 </div>
                 {vdpArt && (vdpCount.errors.length
                   ? <div style={{ fontSize: 11.5, color: "var(--bp-red)", marginTop: -6, marginBottom: 10 }} data-vdp-note="err">✕ {vdpCount.errors.join("; ")}</div>
-                  : <div style={{ fontSize: 11.5, color: "var(--green)", marginTop: -6, marginBottom: 10 }} data-vdp-note="ok">→ {vdpCount.pieces} record{vdpCount.pieces === 1 ? "" : "s"}{vdpCount.twoSided ? ", front and back" : ", front only"}{lay ? ` · ${Math.ceil(vdpCount.pieces / lay.imp)} sheet${Math.ceil(vdpCount.pieces / lay.imp) === 1 ? "" : "s"} per set at ${lay.imp}-up` : ""} · Layout style locked to Unique</div>)}
+                  : <div style={{ fontSize: 11.5, color: "var(--green)", marginTop: -6, marginBottom: 10 }} data-vdp-note="ok">→ {vdpCount.pieces} record{vdpCount.pieces === 1 ? "" : "s"}{vdpCount.twoSided ? ", front and back" : ", front only"}{lay ? ` · ${vdpSheetsPerSet(vdpLayout, vdpCount.pieces, lay.imp)} sheet${vdpSheetsPerSet(vdpLayout, vdpCount.pieces, lay.imp) === 1 ? "" : "s"} per set at ${lay.imp}-up` : ""}</div>)}
+                <Field label="Layout style — variable records">
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                    <span className="imp-pill ok">Master · Repeat</span>
+                    <span style={{ fontSize: 11.5, color: "var(--bp-dim)" }}>stepped under every record</span>
+                  </div>
+                  <Seg value={vdpLayout} onChange={setVdpLayout} dataAttr="data-vdp-layout" options={VDP_STYLES} />
+                  <div className="imp-hint" data-vdp-layout-hint>{vdpLayoutHint(vdpLayout, vdpArt && !vdpCount.errors.length ? vdpCount.pieces : 0, lay ? lay.imp : 1)}</div>
+                </Field>
                 <Field label="Anchor the variable page on the master">
                   <Seg value={vdpAnchor} onChange={setVdpAnchor} dataAttr="data-vdp-anchor"
                        options={[{ v: "center", l: "Centre" }, { v: "tl", l: "Top-left" }, { v: "tr", l: "Top-right" }, { v: "bl", l: "Bottom-left" }, { v: "br", l: "Bottom-right" }]} />
@@ -8922,7 +9007,9 @@ function App() {
                   <div>Gutter: <b>{lay.gutter}″</b>{lay.gutter === 0 ? " (butt-cut)" : ""}</div>
                   {lay.booklet && <div style={{ fontSize: 12, color: "var(--bp-dim)" }}>Spread {lay.booklet.spreadW}×{lay.booklet.spreadH}″ · spine gets no bleed · signatures fold + nest, outermost = cover</div>}
                   {vdpCount && !vdpCount.errors.length && !lay.booklet
-                    ? <div>Sheets: <b>{Math.ceil(vdpCount.pieces / lay.imp) * Math.max(1, spec.qty || 1)}</b> ({vdpCount.pieces} records ÷ {lay.imp}{spec.qty > 1 ? ` × ${spec.qty} sets` : ""})</div>
+                    ? (vdpLayout === "each"
+                        ? <div>Sheets: <b>{vdpCount.pieces * Math.ceil(Math.max(1, spec.qty || 1) / lay.imp)}</b> ({vdpCount.pieces} records, one sheet each{spec.qty > lay.imp ? ` × ${Math.ceil(spec.qty / lay.imp)} for ${spec.qty} of each` : ""})</div>
+                        : <div>Sheets: <b>{Math.ceil(vdpCount.pieces / lay.imp) * Math.max(1, spec.qty || 1)}</b> ({vdpCount.pieces} records ÷ {lay.imp}{vdpLayout === "stack" ? ", cut & stack" : ""}{spec.qty > 1 ? ` × ${spec.qty} sets` : ""})</div>)
                     : spec.qty > 0 && !lay.booklet && <div>Sheets: <b>{Math.ceil(spec.qty / lay.imp)}</b> ({spec.qty} ÷ {lay.imp})</div>}
                   {spec.qty > 0 && lay.booklet && (lay.stepRepeat
                     ? <div>Step and repeat: every cell is one signature — <b>{Math.ceil(spec.qty / lay.booklet.spreadsPerSide)}</b> sheets per signature, one form per signature</div>

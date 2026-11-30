@@ -743,6 +743,69 @@ download the imposed PDF. Useful for testing and one-off jobs.
     prints 13×19″", viewport taller than wide. Harness: `cases_port.json`,
     `ui_port.mjs`.
 
+  ### The master repeats; the records take their own layout style (1.71)
+
+  Owner: "layout style is not available in the variable's art tab. So if I want step and
+  repeat on the master and unique collate cut on the variable the imposition tab should be
+  able to handle that." 1.69 locked Layout style to Unique whenever variable data was on,
+  so a mailing could only come off the cutter sheet by sheet (records 1–2 on sheet 1, 3–4
+  on sheet 2 …) and had to be collated by hand.
+
+  **Two styles, said separately.** With variable data on, the Imposition box shows
+  `Master · Repeat` (a fact: the master is drawn under every record by the merge) and a
+  second control, **Variable records**: `Unique` (gang in order) · `Unique-Collate Cut`
+  (cut & stack) · `Each record its own sheet`. The same control sits in the Variable data
+  section (`data-vdp-layout`); both write one state, `vdpLayout`, which becomes
+  `spec.multiMode` while variable data is on. The master's own Layout style (`multiMode`)
+  is untouched and returns when variable data is switched off. A collating style already
+  chosen on the box is carried to the records when the variable file is dropped — that is
+  what the operator was reaching for. Saved in setups.
+
+  **What each does** (reading order = top row first, left to right):
+
+  | Style | Cell *k* of sheet *s* holds | Sheets per set |
+  |---|---|---|
+  | Unique | record `s·imp + k` | `⌈N / imp⌉` |
+  | Unique-Collate Cut | record `k·D + s`, `D = ⌈N / imp⌉` | `D` |
+  | Each record its own sheet | record `s` in every cell | `N` |
+
+  Collate Cut on the owner's job: 663 records 2-up → 332 sheets, pile 1 = records 1–332,
+  pile 2 = 333–663; cut the lift, put pile 1 on pile 2's front, and the set is in record
+  order. The hint under the control and a note in the job report say this in the job's own
+  numbers (`vdpLayoutHint()`), including when fewer records than a full lift leave cells
+  empty on every sheet.
+
+  **The preview shows the real first sheets.** A preview merges only the records it needs,
+  and for Collate Cut those are not the first few: sheets 1–2 of the owner's job hold
+  records 1, 2, 333 and 334. `vdpPlanRecords(spec, total)` works out the record list for
+  the previewed sheets in the chosen style; `vdpMergeBytes(…, pick)` merges exactly those
+  (`pick` = nothing · a count · a list · a function of the record count) and returns
+  `recs`; the wrapper hands the core `spec.vdpPlan = {total, recs}`, and the core plans
+  from the **full** record count (`nP`, `pieceOf()`), addressing the merged pages by
+  record. So the preview's sheet 1 is the run's sheet 1, and the report, the labels
+  (`FRONT 1/332 · CUT&STACK`) and the sheet totals describe the whole job — the wrapper no
+  longer rewrites them after the fact. A page sequence or blank-page rule renumbers the
+  merged source, so with either active the whole set is merged and the core's ordinary
+  preview cap does the limiting. If a planned record were ever missing the core refuses
+  with "press Impose all" rather than leave a cell quietly empty.
+
+  **Verified.** `ui_vdp171.mjs` (41): a numbered master/record fixture read back cell by
+  cell with pymupdf — Unique `[1,2,3,4][5,6,7,8][9,10,11]`, Collate Cut
+  `[1,4,7,10][2,5,8,11][3,6,9]` with the piles reading 1–11, Each `[1,1,1,1]…`; the master
+  under every record and in no empty cell; duplex backs carrying the same record mirrored
+  across the flip with the back master; previews of 1 and 2 sheets equal to the full run's
+  first sheets in all three styles; quantity as sets. `audit_vdp.py … stack` over the real
+  663-record output in Collate Cut: 26 of 26 — every address and scan once, on its own
+  piece, piles in sequence, scans and master images byte-identical, no white, no RGB black.
+  `reg171.mjs`: 19 runs without variable data (repeat/gang/stack/each, 1- and 2-sided,
+  previews, a page sequence) and the 1.70 variable-data run are identical to 1.70 in
+  report, labels, counts and every content stream; the one difference is intended — a
+  variable-data **preview** now reports the whole job (`4 pieces across 2 sheets`,
+  `FRONT 1/2`) where 1.70 reported the capped one.
+
+  **Rule: when two files share a piece, each has its own layout style — the master
+  repeats, the records collate — and the control says so in two lines, not one lock.**
+
   ### Large files, and a fidelity audit of the variable-data job (1.70)
 
   Owner, 2026-11-30: "raise the upload cap, some files are 500mb. Test for fidelity —
