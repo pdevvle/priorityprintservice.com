@@ -293,7 +293,7 @@
 </style>
 </head>
 <body>
-<div class="imp-build">BUILD 2026-12-01 02:00 UTC · IMPOSE-V1.73</div>
+<div class="imp-build">BUILD 2026-12-01 06:00 UTC · IMPOSE-V1.74</div>
 <div id="pps-impose-root"></div>
 <script type="text/babel">
 // PRIORITY PRINT SERVICE — Auto-Imposition Tool v1
@@ -7238,9 +7238,9 @@ function ImposeBox(P) {
         <Field label="Duplex" style={{ flex: "1 1 100%", minWidth: 0 }}>
           <div data-sides={isBook ? 2 : +spec.sides} data-sheet-flip={P.sheetFlip}>
             <Seg value={dup} onChange={setDup} dataAttr="data-duplex"
-                 options={[{ v: "simplex", l: "Simplex", disabled: isBook, title: isBook ? "a book is always two-sided" : "one side" }, { v: "sef", l: "Duplex · SEF", title: "two-sided, short-edge flip — Fiery SEF, the default on 13″ sheets" }, { v: "lef", l: "Duplex · LEF", title: "two-sided, long-edge flip" }]} />
+                 options={[{ v: "simplex", l: "Simplex", disabled: isBook || !!P.vdpTwo, title: isBook ? "a book is always two-sided" : P.vdpTwo ? "the variable file puts pages on the back — set its Back rule to None for a one-sided job" : "one side" }, { v: "sef", l: "Duplex · SEF", title: "two-sided, short-edge flip — Fiery SEF, the default on 13″ sheets" }, { v: "lef", l: "Duplex · LEF", title: "two-sided, long-edge flip" }]} />
           </div>
-          <div className="imp-hint">{dup === "simplex" ? "One side; nothing is mirrored." : `Two-sided, ${dup === "lef" ? "long" : "short"}-edge flip (${dup.toUpperCase()}): the back of every sheet is mirrored through that edge so the pieces register front to back; the slug names the edge so the Fiery job can match it.`}</div>
+          <div className="imp-hint">{dup === "simplex" ? "One side; nothing is mirrored." : `Two-sided, ${dup === "lef" ? "long" : "short"}-edge flip (${dup.toUpperCase()}): the back of every sheet is mirrored through that edge so the pieces register front to back; the slug names the edge so the Fiery job can match it.`}{P.vdpTwo && !isBook ? " Two-sided because the variable file has pages for the back — set its Back rule to None for a one-sided job." : ""}</div>
         </Field>
         {!isSaddle && dup !== "simplex" && (
           <Field label="Back of the piece" style={{ flex: "1 1 100%", minWidth: 0 }}>
@@ -7666,6 +7666,14 @@ function App() {
   }, [isBound, detTrim, activeOrder]);
 
   useEffect(() => { setAllowMissingFonts(false); }, [art, backArt, gangFiles]);
+  // Variable pages on the back make the job two-sided whatever the master is —
+  // a one-page master with a front + back variable file is the plain case
+  // (1.74). The engine already ran it duplex; the Duplex control said Simplex.
+  useEffect(() => {
+    if (!vdpOn || !vdpArt || isBook || +sides === 2) return;
+    const rc = vdpRecordCount(vdpFront, vdpBack, vdpArt.pageCount);
+    if (!rc.errors.length && rc.twoSided) setSides(2);
+  }, [vdpOn, vdpArt, vdpFront, vdpBack, sides, isBook]);
   // Spot healing strokes (1.64): { F: { [pno]: strokes[] }, B: {…} } — a fact
   // about this job's files, so never in a setup and dropped with the artwork.
   const [heal, setHeal] = useState({ F: {}, B: {} });
@@ -7923,7 +7931,7 @@ function App() {
       const carry = multiMode === "stack" || multiMode === "each";
       if (carry) setVdpLayout(multiMode);
       setSecOpen(o => ({ ...o, vdp: true }));
-      setNotice(`Variable data "${f.name}": ${pageCount} page${pageCount === 1 ? "" : "s"} → ${two ? `${pageCount / 2} records, odd pages on the front and even pages on the back` : `${pageCount} records, one page each`}. The master repeats under every record (step and repeat); how the records go down${carry ? ` — ${multiMode === "stack" ? "Unique-Collate Cut" : "one sheet each"}, carried from Layout style —` : ""} is set under Layout style on the Imposition box or in the Variable data section: Unique · Unique-Collate Cut · one sheet each. Quantity is now sets of all records — set to 1 (one mailing).`);
+      setNotice(`Variable data "${f.name}": ${pageCount} page${pageCount === 1 ? "" : "s"} → ${two ? `${pageCount / 2} records, odd pages on the front and even pages on the back` : `${pageCount} records, one page each${pageCount % 2 === 0 && pageCount >= 2 ? ` — if each record is TWO pages (front, then back), set Front to Odd pages and Back to Even pages: ${pageCount / 2} records, and the job turns two-sided` : ""}`}. The master repeats under every record (step and repeat); how the records go down${carry ? ` — ${multiMode === "stack" ? "Unique-Collate Cut" : "one sheet each"}, carried from Layout style —` : ""} is set under Layout style on the Imposition box or in the Variable data section: Unique · Unique-Collate Cut · one sheet each. Quantity is now sets of all records — set to 1 (one mailing).`);
     } catch (e) { setError(`Variable data file "${f.name}": ${e.message}`); }
   };
   // The variable file alone with its white fills removed — for a FreeForm
@@ -8403,7 +8411,7 @@ function App() {
           )}
 
           <ImposeBox isSaddle={isSaddle} isPB={isPB} isBook={isBook} calc={calc} lay={lay} panelLay={GA.panelLay} part={GA.part} G={GA.G} setG={GA.setG} C={GAC}
-                     art={art} spec={spec} parityBadge={parityBadge} layoutError={layoutInfo.error} vdpOn={!!(vdpOn && vdpArt && !isBook)} vdpLayout={vdpLayout} setVdpLayout={setVdpLayout} vdpPieces={vdpCount && !vdpCount.errors.length ? vdpCount.pieces : 0}
+                     art={art} spec={spec} parityBadge={parityBadge} layoutError={layoutInfo.error} vdpOn={!!(vdpOn && vdpArt && !isBook)} vdpLayout={vdpLayout} setVdpLayout={setVdpLayout} vdpPieces={vdpCount && !vdpCount.errors.length ? vdpCount.pieces : 0} vdpTwo={!!(vdpCount && !vdpCount.errors.length && vdpCount.twoSided)}
                      pricedImp={GA.panelLay && GA.panelLay.pricedImp ? Math.round(GA.panelLay.pricedImp) : 0}
                      trimLong={trimLong} trimShort={trimShort}
                      multiMode={multiMode} setMultiMode={setMultiMode} artRotate={artRotate} setArtRotate={setArtRotate}

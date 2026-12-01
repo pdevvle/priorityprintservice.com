@@ -743,6 +743,33 @@ download the imposed PDF. Useful for testing and one-off jobs.
     prints 13×19″", viewport taller than wide. Harness: `cases_port.json`,
     `ui_port.mjs`.
 
+  ### A one-page master with a front + back variable file (1.74)
+
+  Owner: "how do I assemble it when the master is 1 page, repeating on the 'front' and
+  the variable is two page, with page 1 on the master's front and page 2 on the other
+  side of the sheet?" The engine already did this — `vdpMergeBytes()` takes a back rule
+  with no master back as "the back is the variable page alone" (a back page the size of
+  the master's front, the variable page drawn on it, nothing under it) — but two things
+  on the way there were wrong:
+
+  - with Front = Odd / Back = Even set on a one-sided job the output was duplex while the
+    **Duplex control still read Simplex**. An effect in `App` now sets `sides = 2` as soon
+    as the variable back rule names pages (`vdpRecordCount().twoSided`); the box's Simplex
+    option is disabled with the reason and the hint says "set its Back rule to None for a
+    one-sided job" (`vdpTwo` prop). Back of the piece (Head to head / Head to toe) and the
+    flip edge appear with it.
+  - the drop notice for an even page count on a one-sided job now gives both readings:
+    N records of one page, or — if each record is two pages — set Front to Odd and Back
+    to Even for N/2 records. (With a two-sided job or a two-page master the drop already
+    sets Odd / Even itself.)
+
+  The steps: drop the one-page master as the artwork → Variable data on, drop the variable
+  file → Front = Odd pages, Back = Even pages → choose Duplex SEF or LEF and the record
+  layout style. Verified (`q_onepage2.mjs`, cells read back in Unique and Collate Cut):
+  the master under every front and on no back, each record's page 2 alone on the back and
+  behind its own front, and the report line "no master back — back is the variable page
+  alone".
+
   ### Black only on the variable pages (1.73)
 
   Owner: "is it possible to force greyscale in the form of 100% K on certain pages — in
