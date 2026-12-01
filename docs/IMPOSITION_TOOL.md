@@ -743,6 +743,75 @@ download the imposed PDF. Useful for testing and one-off jobs.
     prints 13×19″", viewport taller than wide. Harness: `cases_port.json`,
     `ui_port.mjs`.
 
+  ### Quality check of 1.73–1.76 (1.77)
+
+  Owner: "Do a quality check on your last work. Try and find any issues that would
+  impede this." Two passes: probes of paths the shipped harnesses never exercised, and
+  an independent review of the diff given the code and not the conclusions. Nine faults,
+  each reproduced before it was fixed.
+
+  **Would have put the wrong thing on a sheet**
+
+  - **Force greyscale / Rasterise pages / per-page bleed in a variable-data preview or
+    `_TEST` file landed on the wrong records.** Those lists are numbered against the
+    full merged run, but a preview merges only the records its sheets hold (Collate Cut
+    sheets 1–2 of 11 records 4-up = records 1, 4, 7, 10, 2, 5, 8, 11), so "page 4"
+    hit whatever sat fourth in the short document. The full run was always right; the
+    test file — the thing 1.76 added so a job can be checked quickly — was not. The
+    wrapper now remaps the lists through the plan (`per` = pages per record, record →
+    its position in `recs`) whenever the merge was capped, and says so.
+  - **A progressive JPEG tagged with an EXIF orientation came out turned** under Black
+    only: the browser decode used for JPEGs the lossless path cannot take honours the
+    tag, a PDF does not. `jpegWithoutExif()` strips APP1 for the decode only.
+  - **"Custom pages…" opened prefilled with `1-<pages>`**, which is every page: picking
+    it for the back turned the job duplex, picking it for Force greyscale rasterised
+    the whole file, before a key was pressed. It opens empty now. And a job the back
+    rule had made Duplex stayed Duplex after the back went to None (blank backs through
+    the press) — the effect that raised `sides` now lowers it again, only when it was
+    the one that raised it (`vdpRaisedSides`).
+
+  **Would have said something untrue about the colour**
+
+  - **"The source's RGB was converted" when nothing was converted** — the RGB merely
+    sat on a page the layout never places (Repeat uses pages 1–2; a preview stops
+    early). New state `unplaced`: "None of it is on the pages placed here … Nothing was
+    converted."
+  - **A content stream the scan could not decode was read as "no colour".** Counted
+    now (`extra.unread`), its page treated as carrying colour, and named.
+  - **RGB the scan still did not see**: Type 3 font glyphs (content streams of their
+    own); a bare `/DeviceRGB cs` with no `sc` after it (the initial colour is RGB
+    black); an RGB space restored by `Q`; an inline picture indexed over RGB
+    (`[/I /RGB …]`); a gradient in a spot colour whose alternate is RGB.
+    `countRGBOps()` keeps the q/Q stack.
+  - **The `_RGB` leak flag had been weakened in 1.76** to require that the files as
+    dropped held no RGB at all, so a job whose RGB was all converted by K-only and then
+    gained RGB from Rasterise was not flagged. It keys on the source after this tool's
+    own conversions again.
+
+  **Tidying**
+
+  - A variable page with no master under it (a one-page master's back) was still drawn
+    through a Multiply blend. Nothing is beneath it to blend with; it is drawn plain,
+    so that side carries no transparency for a RIP to composite.
+  - A book's colour readout counted "sheets" where it meant sheet sides.
+  - The variable file's as-dropped census is cached per file (`VDP_DROP_RGB`) rather
+    than rescanned on every run.
+
+  Verified clean by the review and left alone: `jpegLumaOnly()` (185 JPEGs, 0 sample
+  differences), the cut-and-stack / each-record planning, the grey branch of
+  `stripWhiteFills()`.
+
+  Harness: `qc177.mjs` (25 — one check per finding, the wrong-record cases read back
+  cell by cell), `qc176.mjs` (11); every earlier harness re-run; `reg171.mjs` (streams
+  of non-variable runs identical to 1.76).
+
+  **Not established:** which kind of RGB the owner's current files carry — they have
+  not been seen. The scan now looks in every place a PDF can declare colour that we
+  know of, and says so when it could not read something.
+
+  **Rule: a test file must be the full run's sheets, not a short run of its own — any
+  list numbered against the whole job has to be carried through the cap.**
+
   ### The colour scan looks everywhere; Test: first N sheets (1.76)
 
   Owner, on 1.75: "says no RGB in or out when in fact both have it." Then: "Add feature

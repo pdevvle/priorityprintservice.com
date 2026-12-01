@@ -293,7 +293,7 @@
 </style>
 </head>
 <body>
-<div class="imp-build">BUILD 2026-12-01 16:00 UTC · IMPOSE-V1.76</div>
+<div class="imp-build">BUILD 2026-12-01 20:00 UTC · IMPOSE-V1.77</div>
 <div id="pps-impose-root"></div>
 <script type="text/babel">
 // PRIORITY PRINT SERVICE — Auto-Imposition Tool v1
@@ -4620,6 +4620,22 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
     const vMode = vdpModeOf(spec);
     const r = await vdpMergeBytes(artBytes, backBytes, spec.vdp.bytes, spec, total => vdpPlanRecords(spec, total));
     artBytes = r.bytes; backBytes = null;
+    // A preview / test merges only some records, so page N of the full merged
+    // run is a different page of this source (cut & stack sheet 1 = records
+    // 1, 4, 7 …). Force greyscale, Rasterise and the per-page bleed overrides
+    // are typed against the FULL run: translate them, or they land on the
+    // wrong records in the very file a test exists to print (1.77).
+    if (r.capped) {
+      const per = r.twoSided ? 2 : 1, fullPages = r.total * per, at = new Map(r.recs.map((rec, j) => [rec, j]));
+      const move = P => { const rec = Math.floor((P - 1) / per); return at.has(rec) ? at.get(rec) * per + ((P - 1) % per) + 1 : 0; };
+      const listOf = txt => { const t = String(txt || "").trim().toLowerCase(); if (!t) return [];
+        return /^(all|odd|even)$/.test(t) ? Array.from({ length: fullPages }, (_, k) => k + 1).filter(pn => t === "all" || (pn % 2 === 1) === (t === "odd")) : parsePageList(txt, fullPages); };
+      const moved = txt => { const out = listOf(txt).map(move).filter(Boolean); return out.length ? out.join(", ") : null; };
+      const ab = spec.addBleedPages ? Object.fromEntries(Object.entries(spec.addBleedPages).map(([k, val]) => [move(+k), val]).filter(([k]) => k)) : null;
+      spec = { ...spec, greyPages: spec.greyPages ? moved(spec.greyPages) : spec.greyPages, rasterPages: spec.rasterPages ? moved(spec.rasterPages) : spec.rasterPages,
+               addBleedPages: ab && Object.keys(ab).length ? ab : (spec.addBleedPages ? null : spec.addBleedPages) };
+      if (spec.greyPages || spec.rasterPages) pre.push("Preview / test: the Force greyscale and Rasterise page numbers in the notes below are this short run's own — on the full run they apply to the pages you chose.");
+    }
     spec = { ...spec, multiMode: vMode, sides: r.twoSided ? 2 : 1, vdpSlug: r.slug + (vMode === "stack" ? " cut&stack" : vMode === "each" ? " one sheet each" : ""),
              heal: spec.heal && spec.heal.F ? null : spec.heal,
              vdpPlan: r.capped ? { total: r.total, recs: r.recs } : null,   // preview: which records the merged source holds
@@ -4649,6 +4665,7 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
   }
   const greyWord = /^(all|odd|even)$/i.test(String(spec.greyPages || "").trim()) ? String(spec.greyPages).trim().toLowerCase() : null;
   const grey = greyWord || parsePageList(spec.greyPages);
+  const greyRan = !!(grey.length && artBytes);          // the greyscale raster takes RGB out of the pages it touches
   if (grey.length && artBytes) {
     await progress(greyWord ? `Rasterising ${greyWord} pages in greyscale` : `Rasterising ${grey.length} greyscale page${grey.length === 1 ? "" : "s"}`, 0.1);
     const r = await forceGreyPagesBytes(artBytes, grey);
@@ -4717,16 +4734,22 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
       // Which sides: a duplex flat alternates front, back; a book's sides are
       // not "front" and "back" of one piece, so it only gets a count.
       const flatDuplex = spec.sides === 2 && !isBookCalc(spec.calc);
-      const sides = { duplex: flatDuplex, front: 0, back: 0, frontTotal: 0, backTotal: 0 };
+      const sides = { duplex: flatDuplex, front: 0, back: 0, frontTotal: 0, backTotal: 0, unit: isBookCalc(spec.calc) ? "sheet side" : "sheet" };
       oc.pageHas.forEach((h, k) => { const back = flatDuplex && k % 2 === 1; if (back) { sides.backTotal++; if (h) sides.back++; } else { sides.frontTotal++; if (h) sides.front++; } });
       const nDrop = rgbTotal(dropRGB), nSrc = rgbTotal(srcRGB), nOut = rgbTotal(oc);
-      p.rgbCensus = { source: rgbCopy(dropRGB), output: rgbCopy(oc), sides };
-      if (!srcRGB.unknown && nSrc === 0 && nDrop === 0 && nOut > 0) {
+      // Where did the source's RGB go when the file has none? "converted" is
+      // only true when this tool's passes left none in the source (nSrc = 0)
+      // or the greyscale raster ran; otherwise it is simply on pages this file
+      // does not place (beyond a preview, ignored by Repeat, an unused back).
+      const how = nDrop > 0 && nOut === 0 ? (nSrc === 0 || greyRan ? "converted" : "unplaced") : null;
+      p.rgbCensus = { source: rgbCopy(dropRGB), output: rgbCopy(oc), sides, how };
+      if (!srcRGB.unknown && nSrc === 0 && nOut > 0) {
         p.rgbLeak = rgbCopy(oc);
-        p.warnings = [`⚠ RGB ADDED — the source has no RGB at all, but the imposed output carries ${rgbWords(oc)}. A pass in this tool introduced it (Retouch / Rasterise rasters are RGB until the CMYK render exists). Flagged _RGB.`, ...(p.warnings || [])];
-      } else if (nDrop > 0 && nOut === 0) {
-        // the source had RGB and a pass here took it out (K-only type, Black only, Force greyscale): say what the DOWNLOAD holds
-        p.warnings = [...(p.warnings || []), `No RGB in this file: the files as dropped carried ${rgbWords(dropRGB)}, and all of it was converted to greyscale / black-only before imposing.`];
+        p.warnings = [`⚠ RGB ADDED — ${nDrop ? "after this tool's own conversions the source has no RGB left" : "the source has no RGB at all"}, but the imposed output carries ${rgbWords(oc)}. A pass in this tool introduced it (Retouch / Rasterise rasters are RGB until the CMYK render exists). Flagged _RGB.`, ...(p.warnings || [])];
+      } else if (how === "converted") {
+        p.warnings = [...(p.warnings || []), `No RGB in this file: the files as dropped carried ${rgbWords(dropRGB)}; on the pages placed here it was converted to greyscale / black-only before imposing.`];
+      } else if (how === "unplaced") {
+        p.warnings = [...(p.warnings || []), `No RGB in this file — but the files as dropped carry ${rgbWords(dropRGB)}. None of it is on the pages placed here: it sits on pages this file does not use (beyond this preview or test, pages the layout style ignores, or a side with no rule). Nothing was converted.`];
       } else if (nOut > 0) {
         p.warnings = [...(p.warnings || []), `Source carries RGB: ${rgbWords(dropRGB)} as dropped — the RIP converts what is left with its own profile; colours there will not match a CMYK proof. In this file: ${rgbWords(oc)}, ${rgbSideWords(sides) || "none on any side"}.`
           + (oc.extra.group ? ` ${oc.extra.group} transparency group${oc.extra.group === 1 ? "" : "s"} blend in RGB: everything drawn inside ${oc.extra.group === 1 ? "it" : "them"} — black type and CMYK included — is composited as RGB and reaches the press as RGB.` : "")];
@@ -5641,6 +5664,26 @@ function jpegLumaOnly(b) {
   out[o++] = 0xFF; out[o++] = 0xD9;
   return out.subarray(0, o);
 }
+// A JPEG without its APP1 (EXIF) segments. A PDF renderer draws a DCT image as
+// stored and ignores the EXIF orientation tag; createImageBitmap honours it,
+// so a tagged picture decoded for re-storing came back turned or mirrored.
+function jpegWithoutExif(b) {
+  if (!b || b.length < 4 || b[0] !== 0xFF || b[1] !== 0xD8) return b;
+  const keep = [[0, 2]]; let i = 2, dropped = false;
+  while (i + 4 <= b.length && b[i] === 0xFF) {
+    const m = b[i + 1];
+    if (m === 0xFF) { i++; continue; }
+    if (m === 0xDA || m === 0xD9) break;
+    const L = (b[i + 2] << 8) | b[i + 3]; if (L < 2 || i + 2 + L > b.length) return b;
+    if (m === 0xE1) dropped = true; else keep.push([i, i + 2 + L]);
+    i += 2 + L;
+  }
+  if (!dropped) return b;
+  keep.push([i, b.length]);
+  const out = new Uint8Array(keep.reduce((n, [a, z]) => n + z - a, 0)); let o = 0;
+  for (const [a, z] of keep) { out.set(b.subarray(a, z), o); o += z - a; }
+  return out;
+}
 // What a colour space is, for the purposes of going grey.
 function csKind(ctx, cs, depth) {
   const o = cs instanceof PL.PDFRef ? ctx.lookup(cs) : cs;
@@ -5717,7 +5760,7 @@ async function grayImageObject(ctx, ref) {
     // a JPEG this cannot lift exactly (progressive …): decoded by the browser,
     // stored without loss as a greyscale picture of the same pixel size
     let bmp = null;
-    try { bmp = await createImageBitmap(new Blob([raw], { type: "image/jpeg" })); } catch (e) { return { how: "left", why: "a JPEG the browser could not decode" }; }
+    try { bmp = await createImageBitmap(new Blob([jpegWithoutExif(raw)], { type: "image/jpeg" })); } catch (e) { return { how: "left", why: "a JPEG the browser could not decode" }; }
     if (bmp.width !== w || bmp.height !== h) { try { bmp.close(); } catch (e) {} return { how: "left", why: "a JPEG whose size disagrees with its PDF entry" }; }
     const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
     const cx = cv.getContext("2d", { willReadFrequently: true }); cx.drawImage(bmp, 0, 0); try { bmp.close(); } catch (e) {}
@@ -5786,8 +5829,9 @@ async function grayImagesOnPages(doc, pageNos, colourPageNos, onStep) {
 // Each object is judged once; a page "has RGB" when it or anything it draws
 // does. → { images, ops, extra: {jpx, inline, shading, group, spot, lab}, pageHas, pages }
 const RGB_EXTRA = { jpx: ["JPEG 2000 colour picture", "JPEG 2000 colour pictures"], inline: ["inline RGB picture", "inline RGB pictures"], shading: ["RGB gradient", "RGB gradients"],
-                    group: ["transparency group blending in RGB", "transparency groups blending in RGB"], spot: ["spot colour with an RGB alternate", "spot colours with an RGB alternate"], lab: ["Lab colour space", "Lab colour spaces"] };
-function rgbZero() { return { images: 0, ops: 0, extra: { jpx: 0, inline: 0, shading: 0, group: 0, spot: 0, lab: 0 } }; }
+                    group: ["transparency group blending in RGB", "transparency groups blending in RGB"], spot: ["spot colour with an RGB alternate", "spot colours with an RGB alternate"], lab: ["Lab colour space", "Lab colour spaces"],
+                    unread: ["content stream that could not be read (its colour is unknown)", "content streams that could not be read (their colour is unknown)"] };
+function rgbZero() { return { images: 0, ops: 0, extra: { jpx: 0, inline: 0, shading: 0, group: 0, spot: 0, lab: 0, unread: 0 } }; }
 function rgbTotal(c) { return c ? (c.images || 0) + (c.ops || 0) + Object.keys(RGB_EXTRA).reduce((n, k) => n + ((c.extra && c.extra[k]) || 0), 0) : 0; }
 function rgbAdd(a, b) { a.images += b.images || 0; a.ops += b.ops || 0; if (!a.extra) a.extra = rgbZero().extra; for (const k of Object.keys(RGB_EXTRA)) a.extra[k] += (b.extra && b.extra[k]) || 0; return a; }
 function rgbCopy(c) { return rgbAdd(rgbZero(), c || rgbZero()); }
@@ -5829,6 +5873,19 @@ function rgbScan(doc, pageNos) {
     if ((fam === "/Indexed" || fam === "/I" || fam === "/Pattern") && o.size() >= 2) return csExtra(o.get(1));
     return null;
   };
+  // A stream this cannot decode is counted, and its page is treated as carrying
+  // colour: "none" may only be said of content that was actually read (1.77).
+  const textOf = st => {
+    try { return new TextDecoder("latin1").decode(PL.decodePDFRawStream(st).decode()); }
+    catch (e) { c.extra.unread++; return null; }
+  };
+  const pageText = pg => {
+    const cv = ctx.lookup(pg.node.get(nm("Contents"))); if (!cv) return { text: "", bad: false };
+    const items = cv instanceof PL.PDFArray ? cv.asArray().map(it => ctx.lookup(it)) : [cv];
+    let text = "", bad = false;
+    for (const st of items) { if (!(st instanceof PL.PDFStream)) continue; const t = textOf(st); if (t === null) bad = true; else text += t + "\n"; }
+    return { text, bad };
+  };
   const once = (ref, fn) => {
     if (!(ref instanceof PL.PDFRef)) return fn();
     const k = String(ref); if (memo.has(k)) return memo.get(k);
@@ -5843,20 +5900,27 @@ function rgbScan(doc, pageNos) {
       const re = /(?:^|[\s>\]])BI\b([\s\S]{0,600}?)[\s>\]\/]ID[\s]/g; let m;
       const cd = res ? asDict(ctx.lookup(res.get(nm("ColorSpace")))) : null;
       while ((m = re.exec(text))) {
-        const mm = m[1].match(/\/(?:CS|ColorSpace)\s*\/([^\s\/<>\[\]()]+)/); if (!mm) continue;
+        // a name, or an array — [/I /RGB 255 <…>] is an indexed picture over RGB
+        const mm = m[1].match(/\/(?:CS|ColorSpace)\s*(?:\[\s*\/(?:I|Indexed)\s*)?\/([^\s\/<>\[\]()]+)/); if (!mm) continue;
         const name = mm[1];
         if (name === "RGB" || name === "DeviceRGB" || name === "CalRGB" || (cd && isRGB(cd.get(nm(name))))) { c.extra.inline++; has = true; }
       }
     }
     return has;
   };
-  const shadingHas = sh => { const d = dictOf(sh); if (d && isRGB(d.get(nm("ColorSpace")))) { c.extra.shading++; return true; } return false; };
+  const shadingHas = sh => {
+    const d = dictOf(sh); if (!d) return false;
+    const cs = d.get(nm("ColorSpace"));
+    if (isRGB(cs)) { c.extra.shading++; return true; }
+    const x = csExtra(cs); if (x) { c.extra[x]++; return true; }      // a gradient in a spot colour over RGB, or Lab
+    return false;
+  };
   const formHas = (st, res, depth) => {
     if (!(st instanceof PL.PDFStream)) return false;
     const fr = asDict(ctx.lookup(st.dict.get(nm("Resources")))) || res;
     let has = false;
     if (groupRGB(st.dict)) { c.extra.group++; has = true; }
-    if (streamHas(streamText(st), fr)) has = true;
+    const t = textOf(st); if (t === null) has = true; else if (streamHas(t, fr)) has = true;
     if (resHas(fr, depth + 1)) has = true;
     return has;
   };
@@ -5882,8 +5946,18 @@ function rgbScan(doc, pageNos) {
       const p = ctx.lookup(v), d = dictOf(p); if (!d) return false;
       const pt = d.lookup(nm("PatternType")); const ptn = pt && typeof pt.asNumber === "function" ? pt.asNumber() : 0;
       if (ptn === 2) return shadingHas(ctx.lookup(d.get(nm("Shading"))));
-      if (p instanceof PL.PDFStream) { const pr = asDict(ctx.lookup(d.get(nm("Resources")))) || res; const a = streamHas(streamText(p), pr), b = resHas(pr, depth + 1); return a || b; }
+      if (p instanceof PL.PDFStream) { const pr = asDict(ctx.lookup(d.get(nm("Resources")))) || res; const t = textOf(p); const a = t === null ? true : streamHas(t, pr), b = resHas(pr, depth + 1); return a || b; }
       return false;
+    }));
+    // Type 3 fonts draw their glyphs with content streams of their own
+    each("Font", v => once(v, () => {
+      const f = asDict(ctx.lookup(v)); if (!f || String(f.get(nm("Subtype")) || "") !== "/Type3") return false;
+      const cp = asDict(ctx.lookup(f.get(nm("CharProcs")))); if (!cp) return false;
+      const fr = asDict(ctx.lookup(f.get(nm("Resources")))) || res;
+      let has = false;
+      for (const [, g] of cp.entries()) { if (once(g, () => { const gs = ctx.lookup(g); if (!(gs instanceof PL.PDFStream)) return false; const t = textOf(gs); return t === null ? true : streamHas(t, fr); })) has = true; }
+      if (fr !== res && resHas(fr, depth + 1)) has = true;
+      return has;
     }));
     each("ExtGState", v => once(v, () => {
       const g = asDict(ctx.lookup(v)); const sm = g ? asDict(ctx.lookup(g.get(nm("SMask")))) : null; if (!sm) return false;
@@ -5899,7 +5973,8 @@ function rgbScan(doc, pageNos) {
     const pg = pages[pno - 1], res = pageResources(pg.node);
     let has = false;
     if (groupRGB(pg.node)) { c.extra.group++; has = true; }
-    if (streamHas(pageContentText(pg), res)) has = true;
+    const pt = pageText(pg); if (pt.bad) has = true;
+    if (streamHas(pt.text, res)) has = true;
     if (resHas(res, 0)) has = true;
     return has;
   });
@@ -5911,7 +5986,7 @@ function rgbCensusSides(doc) { return rgbScan(doc); }
 // side, not how many objects.
 function rgbSideWords(sides) {
   if (!sides) return "";
-  if (!sides.duplex) return sides.front ? `on ${sides.front} of ${sides.frontTotal} sheet${sides.frontTotal === 1 ? "" : "s"}` : "";
+  if (!sides.duplex) return sides.front ? `on ${sides.front} of ${sides.frontTotal} ${sides.unit || "sheet"}${sides.frontTotal === 1 ? "" : "s"}` : "";
   const f = sides.front, b = sides.back;
   if (f && b) return `on BOTH sides (${f} of ${sides.frontTotal} fronts, ${b} of ${sides.backTotal} backs)`;
   if (f) return `on the FRONT sides only (${f} of ${sides.frontTotal}); the backs carry none`;
@@ -5937,7 +6012,10 @@ function PagePick({ value, onChange, total, name, none, noneValue, placeholder }
   const typed = useRef(false);
   useEffect(() => { if (!typed.current && named) setOpen(false); typed.current = false; }, [value]);
   const key = open || !named ? "custom" : named;
-  const pick = k => { setOpen(k === "custom"); onChange(k === "custom" ? (total ? `1-${total}` : "1-") : k === "none" ? (noneValue == null ? "none" : noneValue) : k); };
+  // Custom opens an EMPTY box: a prefilled "1-<pages>" meant every page the
+  // moment it opened — a back rule that turned the job duplex, a greyscale
+  // list that rasterised the whole file — before anything was typed (1.77).
+  const pick = k => { if (k === "custom") typed.current = String(value == null ? "" : value) !== ""; setOpen(k === "custom"); onChange(k === "custom" ? "" : k === "none" ? (noneValue == null ? "none" : noneValue) : k); };
   return (<div>
     <select value={key} onChange={e => pick(e.target.value)} {...{ ["data-" + name]: key }}>
       {none != null && <option value="none">{none}</option>}
@@ -5946,7 +6024,7 @@ function PagePick({ value, onChange, total, name, none, noneValue, placeholder }
       <option value="even">Even pages — 2, 4, 6 …</option>
       <option value="custom">Custom pages…</option>
     </select>
-    {key === "custom" && <input type="text" value={value} {...{ ["data-" + name + "-custom"]: "" }} onChange={e => { typed.current = true; onChange(e.target.value); }} placeholder={placeholder || "1-50 · 3, 7, 9 · 5x2"} style={{ marginTop: 6 }} />}
+    {key === "custom" && <input type="text" value={value} {...{ ["data-" + name + "-custom"]: "" }} onChange={e => { typed.current = true; onChange(e.target.value); }} autoFocus placeholder={placeholder || (total ? `1-${total} · 3, 7, 9 · 5x2` : "1-50 · 3, 7, 9 · 5x2")} style={{ marginTop: 6 }} />}
   </div>);
 }
 function VdpPagePick({ value, onChange, side, total }) {
@@ -6004,6 +6082,7 @@ function vdpPreviewCap(spec) {
 // (front, [back], front, [back] …). Returns bytes and what was done.
 // `pick` says which records: nothing = all; a number = the first N; an array
 // of record indices; or a function (record count) → one of those (1.71).
+const VDP_DROP_RGB = new WeakMap();        // variable file bytes → its RGB census as dropped
 async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
   const v = spec.vdp || {};
   const mdoc = await loadPdf(masterBytes, "master");
@@ -6013,7 +6092,10 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
   // callers do, and embedPage throws at save time without it.
   ensurePageContents(mdoc); if (bdoc) ensurePageContents(bdoc); ensurePageContents(vdoc);
   const total = vdoc.getPageCount();
-  let rgbDropped = null; try { rgbDropped = rgbCensus(vdoc); } catch (e) { rgbDropped = null; }   // before K-only / Black only touch it
+  // Before K-only / Black only touch it. The same file is merged again on every
+  // setting change, and its census as dropped never changes: kept per byte array.
+  let rgbDropped = (vdpBytes && typeof vdpBytes === "object" && VDP_DROP_RGB.get(vdpBytes)) || null;
+  if (!rgbDropped) { try { rgbDropped = rgbCopy(rgbCensus(vdoc)); if (vdpBytes && typeof vdpBytes === "object") VDP_DROP_RGB.set(vdpBytes, rgbDropped); } catch (e) { rgbDropped = null; } }
   const rc = vdpRecordCount(v.front, v.back, total);
   if (rc.errors.length) throw new Error("Variable data: " + rc.errors.join("; ") + ".");
   const twoSided = rc.twoSided || +spec.sides === 2;
@@ -6088,7 +6170,11 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
       if (pno) {
         const o = await ov(pno);
         const p = place(mbox.w, mbox.h, o.box);
-        pg.drawPage(o.form, { x: p.x, y: p.y, width: p.ow, height: p.oh, rotate: PL.degrees(theta), blendMode: blend });
+        // No master under this side (a one-page master's back): nothing to
+        // blend with, so no blend state — the side stays free of transparency
+        // and grey reaches the press as plain black, not through a compositor.
+        pg.drawPage(o.form, form ? { x: p.x, y: p.y, width: p.ow, height: p.oh, rotate: PL.degrees(theta), blendMode: blend }
+                                 : { x: p.x, y: p.y, width: p.ow, height: p.oh, rotate: PL.degrees(theta) });
       }
     }
   }
@@ -6111,7 +6197,7 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
   const bytes = await out.save({ useObjectStreams: false });
   const unusedMaster = mdoc.getPageCount() - (twoSided && !bdoc ? 2 : 1);
   const d = l => l.length <= 6 ? l.join(",") : `${l[0]}…${l[l.length - 1]} (${l.length})`;
-  notes.unshift(`VARIABLE DATA: ${rc.pieces} record${rc.pieces === 1 ? "" : "s"} from "${v.name || "variable file"}" (${total} pages) over the master's page 1${twoSided ? (bdoc ? " and the back file" : mBack ? " and page 2" : " (no master back — back is the variable page alone)") : ""}: front ← variable pages ${d(rc.front)}${rc.back.length ? `, back ← ${d(rc.back)}` : ""}; ${blend === PL.BlendMode.Multiply ? "MULTIPLY blend (white in the variable page vanishes)" : "NORMAL blend (the variable page is opaque)"}; anchored ${anchor}${dx || dy ? ` shifted ${(+v.dx || 0)}″ right ${(+v.dy || 0)}″ down` : ""}${rot ? `, turned ${rot}° clockwise` : ""}${sc !== 1 ? `, scale ${Math.round(sc * 100)}%` : ""}.`
+  notes.unshift(`VARIABLE DATA: ${rc.pieces} record${rc.pieces === 1 ? "" : "s"} from "${v.name || "variable file"}" (${total} pages) over the master's page 1${twoSided ? (bdoc ? " and the back file" : mBack ? " and page 2" : " (no master back — back is the variable page alone, drawn without blending)") : ""}: front ← variable pages ${d(rc.front)}${rc.back.length ? `, back ← ${d(rc.back)}` : ""}; ${blend === PL.BlendMode.Multiply ? "MULTIPLY blend (white in the variable page vanishes)" : "NORMAL blend (the variable page is opaque)"}; anchored ${anchor}${dx || dy ? ` shifted ${(+v.dx || 0)}″ right ${(+v.dy || 0)}″ down` : ""}${rot ? `, turned ${rot}° clockwise` : ""}${sc !== 1 ? `, scale ${Math.round(sc * 100)}%` : ""}.`
     + (stripped && v.stripWhite !== false ? ` White fills removed: ${stripped.removed} on ${stripped.pages} page${stripped.pages === 1 ? "" : "s"}${stripped.skipped ? ` (${stripped.skipped} page${stripped.skipped === 1 ? "" : "s"} with inline images left as they are)` : ""}.` : "")
     + (stripped && stripped.kOps ? ` Neutral RGB set to black-only (DeviceGray): ${stripped.kOps} colour operator${stripped.kOps === 1 ? "" : "s"} — black type prints with black toner alone.` : "")
     + (grayRep ? ` BLACK ONLY on the ${gsel === "both" ? "front and back" : gsel} variable pages: ${grayRep.jpeg + grayRep.pixels + grayRep.palette} picture${grayRep.jpeg + grayRep.pixels + grayRep.palette === 1 ? "" : "s"} converted to greyscale at ${grayRep.jpeg + grayRep.pixels + grayRep.palette === 1 ? "its" : "their"} own resolution`
@@ -6220,6 +6306,7 @@ function countRGBOps(text, res, ctx) {
   if (!text) return 0;
   const toks = tokenizeContent(text);
   let n = 0, fillRGB = false, strokeRGB = false, lastName = null;
+  const stack = [];                                        // the colour space is graphics state: q saves it, Q restores it
   const csDict = res ? asDict(res.lookup(PL.PDFName.of("ColorSpace"))) : null;
   const named = name => {
     if (name === "/DeviceRGB" || name === "/CalRGB" || name === "/RGB") return true;
@@ -6230,12 +6317,15 @@ function countRGBOps(text, res, ctx) {
     if (t.k === "name") { lastName = t.v; continue; }
     if (t.k !== "op") continue;
     switch (t.v) {
+      case "q": stack.push([fillRGB, strokeRGB]); break;
+      case "Q": if (stack.length) { const e = stack.pop(); fillRGB = e[0]; strokeRGB = e[1]; } break;
       case "rg": n++; fillRGB = true; break;
       case "RG": n++; strokeRGB = true; break;
       case "g": case "k": fillRGB = false; break;
       case "G": case "K": strokeRGB = false; break;
-      case "cs": fillRGB = !!(lastName && named(lastName)); break;
-      case "CS": strokeRGB = !!(lastName && named(lastName)); break;
+      // choosing an RGB space is itself RGB: its initial colour is RGB black, painted with or without an sc
+      case "cs": fillRGB = !!(lastName && named(lastName)); if (fillRGB) n++; break;
+      case "CS": strokeRGB = !!(lastName && named(lastName)); if (strokeRGB) n++; break;
       case "sc": case "scn": if (fillRGB) n++; break;
       case "SC": case "SCN": if (strokeRGB) n++; break;
     }
@@ -6323,7 +6413,7 @@ function imposedFilename(spec, layout) {
 }
 
 // Engine surface for headless tests / console debugging
-window.__ppsImpose = { rgbScan, rgbWords, rgbTotal, rgbCensus, rgbCensusSides, rgbSideWords, parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, jpegLumaOnly, grayImagesOnPages, rgbCensusPages, vdpPlanRecords, vdpLayoutHint, vdpSheetsPerSet, vdpModeOf, stripWhiteFills, uploadPdfToOrder, marksTrimCandidates, confirmCropMarks, detectMarksTrim };
+window.__ppsImpose = { jpegWithoutExif, countRGBOps, rgbScan, rgbWords, rgbTotal, rgbCensus, rgbCensusSides, rgbSideWords, parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, jpegLumaOnly, grayImagesOnPages, rgbCensusPages, vdpPlanRecords, vdpLayoutHint, vdpSheetsPerSet, vdpModeOf, stripWhiteFills, uploadPdfToOrder, marksTrimCandidates, confirmCropMarks, detectMarksTrim };
 
 // ═══════════════════════════════════════════════════════════════
 // UI
@@ -7816,10 +7906,15 @@ function App() {
   // Variable pages on the back make the job two-sided whatever the master is —
   // a one-page master with a front + back variable file is the plain case
   // (1.74). The engine already ran it duplex; the Duplex control said Simplex.
+  // …and when that back rule goes away again the job this effect made duplex
+  // goes back to one side (a duplex the operator chose themselves is kept).
+  const vdpRaisedSides = useRef(false);
   useEffect(() => {
-    if (!vdpOn || !vdpArt || isBook || +sides === 2) return;
+    if (!vdpOn || !vdpArt || isBook) return;
     const rc = vdpRecordCount(vdpFront, vdpBack, vdpArt.pageCount);
-    if (!rc.errors.length && rc.twoSided) setSides(2);
+    if (rc.errors.length && !/no pages selected/.test(rc.errors.join(" "))) return;
+    if (rc.twoSided && +sides !== 2) { vdpRaisedSides.current = true; setSides(2); }
+    else if (!rc.twoSided && +sides === 2 && vdpRaisedSides.current) { vdpRaisedSides.current = false; setSides(1); }
   }, [vdpOn, vdpArt, vdpFront, vdpBack, sides, isBook]);
   // Spot healing strokes (1.64): { F: { [pno]: strokes[] }, B: {…} } — a fact
   // about this job's files, so never in a setup and dropped with the artwork.
@@ -8476,6 +8571,7 @@ function App() {
       const outC = viewRes.rgbCensus.output, nOut = rgbTotal(outC), nSrc = rgbTotal(src);
       const where = rgbSideWords(viewRes.rgbCensus.sides), pv = viewRes.preview ? " · previewed sheets" : "";
       if (!nSrc && !nOut) pill("col", "ok", "no RGB in or out", "Colour", { "data-truth-rgb": "none" });
+      else if (!nOut && viewRes.rgbCensus.how === "unplaced") pill("col", "ok", `no RGB in this file — the source's RGB (${rgbWords(src)}) is on pages not placed here${pv}`, "Colour", { "data-truth-rgb": "unplaced" });
       else if (!nOut) pill("col", "ok", `no RGB in this file — the source's was converted (${rgbWords(src)})${pv}`, "Colour", { "data-truth-rgb": "converted" });
       else pill("col", "warn", `RGB in this file ${where || ""} — ${rgbWords(outC)}${pv}`, "Colour",
                 { "data-truth-rgb": viewRes.rgbCensus.sides && viewRes.rgbCensus.sides.duplex ? (viewRes.rgbCensus.sides.front && viewRes.rgbCensus.sides.back ? "both" : viewRes.rgbCensus.sides.front ? "front" : "back") : "some" });
@@ -8527,7 +8623,7 @@ function App() {
   if (art && !(art.threats && art.threats.length)) F("pass", "No active content", "No JavaScript, launch actions, attachments or form fields in the file.");
   if (viewRes && !(viewRes.fontsMissing && viewRes.fontsMissing.length)) F("pass", "Fonts embedded", "Every font the output uses is embedded, or is one of the standard 14.");
   if (viewRes && viewRes.rgbCensus && !viewRes.rgbLeak && rgbTotal(viewRes.rgbCensus.source) === 0 && rgbTotal(viewRes.rgbCensus.output) === 0) F("pass", "No RGB in or out", "Neither the source nor the output carries an RGB image or colour operator.");
-  else if (viewRes && viewRes.rgbCensus && !viewRes.rgbLeak && rgbTotal(viewRes.rgbCensus.output) === 0) F("pass", "No RGB in this file", "The source carried RGB; every bit of it was converted to greyscale before imposing.");
+  else if (viewRes && viewRes.rgbCensus && !viewRes.rgbLeak && rgbTotal(viewRes.rgbCensus.output) === 0) F("pass", "No RGB in this file", viewRes.rgbCensus.how === "unplaced" ? "The source carries RGB, but only on pages this file does not place; nothing was converted." : "The source carried RGB; on the pages placed here it was converted to greyscale before imposing.");
   const outFlags = viewRes ? (viewRes.filename.match(/_(FLATPROOF|RGB|RAW|OVERFLOW|RETOUCHED|FONTS|UNAPPROVED)(?=[_.])/g) || []).map(x => x.slice(1)) : [];
   const apprWords = { verified: "verified — the approved bytes", raw: "raw upload (not the approved print file)", mismatch: "NOT the approved file", unverifiable: "cannot be checked (no HTTPS)", unbound: "order predates approval hashes" };
   const GAC = sheetCtx();
