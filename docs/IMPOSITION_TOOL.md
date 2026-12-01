@@ -743,6 +743,44 @@ download the imposed PDF. Useful for testing and one-off jobs.
     prints 13×19″", viewport taller than wide. Harness: `cases_port.json`,
     `ui_port.mjs`.
 
+  ### The Colour readout describes the download, side by side (1.75)
+
+  Owner, after using a black-only setting: "I applied that setting and the download was
+  rgb." Reproduced with a one-page CMYK master and two-page variable records
+  (`q_rgb.mjs`, through the UI's Download button, every route):
+
+  | Setting | What the downloaded file holds |
+  |---|---|
+  | Black only · Back | no RGB anywhere |
+  | Black only · Front | the scans on the backs still RGB (they were not asked for) |
+  | Black only · Front and back | no RGB anywhere |
+  | Force greyscale · Even | no RGB anywhere |
+  | Force greyscale · Odd | fronts grey (master included); scans on the backs still RGB |
+
+  No route produced RGB on the side it was asked to make black. What was wrong was the
+  tool's own word for it: the header **Colour** pill and the report said "source carries
+  RGB (12 images)" even when the downloaded file had none (Force greyscale · Even) — the
+  census was of the source, taken before the pass that removed it — and when RGB did
+  remain, nothing said on which side.
+
+  Now `rgbCensusSides(outDoc)` censuses the output once (each XObject judged once, a
+  memo per object) and returns which pages still reach RGB; the wrapper folds that into
+  `res.rgbCensus.sides = {duplex, front, frontTotal, back, backTotal}` (a duplex flat
+  alternates front, back; a book only gets a count). `rgbSideWords()` phrases it. The
+  pill (`data-truth-rgb` = `none · converted · front · back · both · some`) reads:
+
+  - `no RGB in or out`
+  - `no RGB in this file — the source's was converted (12 images, 0 operators)`
+  - `RGB in this file on the BACK sides only (6 of 6); the fronts carry none — 12 images,
+    0 operators`
+
+  and the report line gains "In this file: … on the BACK sides only …", or becomes
+  "No RGB in this file: the source carried … and all of it was converted to greyscale
+  before imposing." A preview says "previewed sheets".
+
+  **Rule: a readout about colour describes the file the operator is about to send — and
+  says which side — not the file they dropped.**
+
   ### A one-page master with a front + back variable file (1.74)
 
   Owner: "how do I assemble it when the master is 1 page, repeating on the 'front' and
