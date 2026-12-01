@@ -293,7 +293,7 @@
 </style>
 </head>
 <body>
-<div class="imp-build">BUILD 2026-12-01 10:00 UTC · IMPOSE-V1.75</div>
+<div class="imp-build">BUILD 2026-12-01 16:00 UTC · IMPOSE-V1.76</div>
 <div id="pps-impose-root"></div>
 <script type="text/babel">
 // PRIORITY PRINT SERVICE — Auto-Imposition Tool v1
@@ -4511,7 +4511,8 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
   const pre = [];
   const fontsMissing = [];                              // names let through on override → res.fontsMissing
   let srcFlat = null, srcIntentDoc = null;              // Brief A: flattened-proof verdict; source doc holding /OutputIntents
-  const srcRGB = { images: 0, ops: 0, unknown: false }; // RGB in the source (front + back), to judge the output against
+  const srcRGB = { ...rgbZero(), unknown: false };      // RGB in the source after this tool's own conversions, to judge the output against
+  const dropRGB = rgbZero();                            // RGB in the files exactly as dropped — what "the source" means to the operator (1.76)
   lastRaster = null;                                    // never inherit a previous job's raster note
   let frontRaster = null;
   // Source preflight — on the bytes as dropped, before any pass rewrites them.
@@ -4529,7 +4530,7 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
     pre.push(...fontNotes(doc, "artwork", spec, fontsMissing));
     // Brief A: what kind of file is this, and does it carry RGB at all?
     try { srcFlat = inspectFlatProof(doc); const fn = flatProofNote(srcFlat, "the artwork"); if (fn) pre.push(fn); } catch (e) { srcFlat = null; }
-    try { const c = rgbCensus(doc); srcRGB.images += c.images; srcRGB.ops += c.ops; } catch (e) { srcRGB.unknown = true; }
+    try { const c = rgbCensus(doc); rgbAdd(srcRGB, c); rgbAdd(dropRGB, c); } catch (e) { srcRGB.unknown = true; }
     try { if (doc.catalog.get(PL.PDFName.of("OutputIntents"))) srcIntentDoc = doc; } catch (e) {}
     try {
       // UserUnit scales a page's units; nothing here honours it, so say so.
@@ -4571,7 +4572,7 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
       if (lastRaster) { const n = rasterNote(lastRaster, tw, th); if (n) pre.push(n); lastRaster = null; }
       const bdoc = await loadPdf(bb, "back file");
       try { const fb = inspectFlatProof(bdoc); const fn = flatProofNote(fb, "the back file"); if (fn) { pre.push(fn); if (!srcFlat || !(srcFlat.allFlat || srcFlat.byProducer)) srcFlat = fb; } } catch (e) {}
-      try { const c = rgbCensus(bdoc); srcRGB.images += c.images; srcRGB.ops += c.ops; } catch (e) { srcRGB.unknown = true; }
+      try { const c = rgbCensus(bdoc); rgbAdd(srcRGB, c); rgbAdd(dropRGB, c); } catch (e) { srcRGB.unknown = true; }
       if (bdoc.__ppsRepairNote) pre.push("⚠ " + bdoc.__ppsRepairNote);
       if (bdoc.__ppsClipNote) pre.push(bdoc.__ppsClipNote);
       if (bdoc.__ppsMaskNote) pre.push(...bdoc.__ppsMaskNote);
@@ -4626,7 +4627,8 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
     pre.push(...r.notes);
     fontsMissing.push(...r.fontsMissing.filter(x => !fontsMissing.includes(x)));
     // The variable file is part of the source now: its RGB is the source's, not this run's.
-    if (r.rgb.unknown) srcRGB.unknown = true; else { srcRGB.images += r.rgb.images; srcRGB.ops += r.rgb.ops; }
+    if (r.rgb.unknown) srcRGB.unknown = true; else rgbAdd(srcRGB, r.rgb);
+    rgbAdd(dropRGB, r.rgbDropped || r.rgb);
     vdpInfo = r;
   }
   const healedPages = new Set();
@@ -4717,15 +4719,17 @@ async function imposePdfStages(artBytes, backBytes, spec, gangFiles) {
       const flatDuplex = spec.sides === 2 && !isBookCalc(spec.calc);
       const sides = { duplex: flatDuplex, front: 0, back: 0, frontTotal: 0, backTotal: 0 };
       oc.pageHas.forEach((h, k) => { const back = flatDuplex && k % 2 === 1; if (back) { sides.backTotal++; if (h) sides.back++; } else { sides.frontTotal++; if (h) sides.front++; } });
-      p.rgbCensus = { source: { images: srcRGB.images, ops: srcRGB.ops }, output: { images: oc.images, ops: oc.ops }, sides };
-      if (!srcRGB.unknown && srcRGB.images + srcRGB.ops === 0 && oc.images + oc.ops > 0) {
-        p.rgbLeak = oc;
-        p.warnings = [`⚠ RGB ADDED — the source has no RGB at all, but the imposed output carries ${oc.images} RGB image${oc.images === 1 ? "" : "s"} and ${oc.ops} RGB colour operator${oc.ops === 1 ? "" : "s"}. A pass in this tool introduced it (Retouch / Rasterise / greyscale rasters are RGB until the CMYK render exists). Flagged _RGB.`, ...(p.warnings || [])];
-      } else if (srcRGB.images + srcRGB.ops > 0 && oc.images + oc.ops === 0) {
-        // the source had RGB and a pass here took it out (Force greyscale, Black only): say what the DOWNLOAD holds
-        p.warnings = [...(p.warnings || []), `No RGB in this file: the source carried ${srcRGB.images} RGB image${srcRGB.images === 1 ? "" : "s"} and ${srcRGB.ops} RGB colour operator${srcRGB.ops === 1 ? "" : "s"}, and all of it was converted to greyscale before imposing.`];
-      } else if (srcRGB.images + srcRGB.ops > 0) {
-        p.warnings = [...(p.warnings || []), `Source carries RGB: ${srcRGB.images} image${srcRGB.images === 1 ? "" : "s"}, ${srcRGB.ops} colour operator${srcRGB.ops === 1 ? "" : "s"} — the RIP converts these with its own profile; colours there will not match a CMYK proof. In this file: ${oc.images} RGB image${oc.images === 1 ? "" : "s"}, ${oc.ops} RGB operator${oc.ops === 1 ? "" : "s"}, ${rgbSideWords(sides) || "none on any side"}.`];
+      const nDrop = rgbTotal(dropRGB), nSrc = rgbTotal(srcRGB), nOut = rgbTotal(oc);
+      p.rgbCensus = { source: rgbCopy(dropRGB), output: rgbCopy(oc), sides };
+      if (!srcRGB.unknown && nSrc === 0 && nDrop === 0 && nOut > 0) {
+        p.rgbLeak = rgbCopy(oc);
+        p.warnings = [`⚠ RGB ADDED — the source has no RGB at all, but the imposed output carries ${rgbWords(oc)}. A pass in this tool introduced it (Retouch / Rasterise rasters are RGB until the CMYK render exists). Flagged _RGB.`, ...(p.warnings || [])];
+      } else if (nDrop > 0 && nOut === 0) {
+        // the source had RGB and a pass here took it out (K-only type, Black only, Force greyscale): say what the DOWNLOAD holds
+        p.warnings = [...(p.warnings || []), `No RGB in this file: the files as dropped carried ${rgbWords(dropRGB)}, and all of it was converted to greyscale / black-only before imposing.`];
+      } else if (nOut > 0) {
+        p.warnings = [...(p.warnings || []), `Source carries RGB: ${rgbWords(dropRGB)} as dropped — the RIP converts what is left with its own profile; colours there will not match a CMYK proof. In this file: ${rgbWords(oc)}, ${rgbSideWords(sides) || "none on any side"}.`
+          + (oc.extra.group ? ` ${oc.extra.group} transparency group${oc.extra.group === 1 ? "" : "s"} blend in RGB: everything drawn inside ${oc.extra.group === 1 ? "it" : "them"} — black type and CMYK included — is composited as RGB and reaches the press as RGB.` : "")];
       }
       let changed = false;
       if (srcIntentDoc && !outDoc.catalog.get(PL.PDFName.of("OutputIntents"))) changed = carryOutputIntents(srcIntentDoc, outDoc);
@@ -5315,7 +5319,19 @@ function stripWhiteFills(doc, pageNos, opts) {
   // in the page and in the forms it draws. Pictures are grayImagesOnPages().
   const doWhite = !opts || opts.white !== false, doK = !!(opts && opts.kNeutral);
   const grayPages = opts && opts.grayPages && opts.grayPages.length ? new Set(opts.grayPages) : null;
-  let gOps = 0; const gLeft = { shading: 0, space: 0, inline: 0, shared: 0 };
+  let gOps = 0, gGroups = 0; const gLeft = { shading: 0, space: 0, inline: 0, shared: 0 };
+  // A transparency group stated as blending in RGB turns everything inside it
+  // into RGB at the RIP — grey type included. On a page made grey its blend
+  // space is set to DeviceGray (a new dict, never a shared one edited in place).
+  const grayGroup = dict => {
+    try {
+      const g = asDict(ctx.lookup(dict.get(PL.PDFName.of("Group"))));
+      if (!g || String(g.get(PL.PDFName.of("S")) || "") !== "/Transparency" || !isRGBColorSpace(ctx, g.get(PL.PDFName.of("CS")), 0)) return;
+      const d = {}; for (const [k, val] of g.entries()) d[k.toString().slice(1)] = val;
+      d.CS = "DeviceGray";
+      dict.set(PL.PDFName.of("Group"), ctx.obj(d)); gGroups++;
+    } catch (e) { /* left as it is; the census reports it */ }
+  };
   const gfmt = x => String(+Math.min(1, Math.max(0, x)).toFixed(4));
   const ctx = doc.context, pages = doc.getPages();
   const nums = pageNos && pageNos.length ? [...new Set(pageNos)] : pages.map((_, i) => i + 1);
@@ -5390,6 +5406,7 @@ function stripWhiteFills(doc, pageNos, opts) {
       const st = ctx.lookup(ref);
       if (!(st instanceof PL.PDFStream) || String(st.dict.get(PL.PDFName.of("Subtype"))) !== "/Form") continue;
       seenForms.set(ref.toString(), !!gray);
+      if (gray) grayGroup(st.dict);
       const fres = asDict(ctx.lookup(st.dict.get(PL.PDFName.of("Resources")))) || res;
       try {
         const r = rewrite(streamText(st), fres, gray);
@@ -5406,13 +5423,14 @@ function stripWhiteFills(doc, pageNos, opts) {
   for (const pno of order) {
     const page = pages[pno - 1]; if (!page) continue;
     const gray = !!(grayPages && grayPages.has(pno));
+    if (gray) grayGroup(page.node);
     const src = pageContentText(page);
     const r = src ? rewrite(src, pageResources(page.node), gray) : null;
     if (r && r.skip) { skipped++; continue; }
     if (r && r.text != null) { page.node.set(PL.PDFName.of("Contents"), ctx.register(ctx.flateStream(r.text))); touched++; }
     try { doForms(pageResources(page.node), 0, gray); } catch (e) { /* forms are best-effort */ }
   }
-  return { removed, pages: touched, skipped, kOps, gOps, gLeft };
+  return { removed, pages: touched, skipped, kOps, gOps, gGroups, gLeft };
 }
 // ── Black only for chosen variable pages (1.73) ─────────────────────────────
 // "Force greyscale" rasterises a whole page at 300 DPI; on a merged variable
@@ -5757,41 +5775,138 @@ async function grayImagesOnPages(doc, pageNos, colourPageNos, onStep) {
   }
   return out;
 }
-// The census of an imposed output AND which of its sheet sides still reach RGB
-// (1.75): each XObject is judged once (totals count it once, as rgbCensus
-// does), and a side "has RGB" when its own stream or anything it draws does.
-// → { images, ops, pageHas: [bool per page] }
-function rgbCensusSides(doc) {
-  const ctx = doc.context, memo = new Map();
-  let images = 0, ops = 0;
-  const resHas = (res, depth) => {
-    const xo = res ? asDict(ctx.lookup(res.get(PL.PDFName.of("XObject")))) : null;
-    if (!xo || depth > 10) return false;
-    let any = false;
-    for (const [, ref] of xo.entries()) {
-      const key = String(ref);
-      if (memo.has(key)) { any = memo.get(key) || any; continue; }
-      memo.set(key, false);                                   // cycle guard; settled below
-      const st = ctx.lookup(ref); if (!(st instanceof PL.PDFStream)) continue;
-      const sub = String(st.dict.get(PL.PDFName.of("Subtype")) || "");
-      let has = false;
-      if (sub === "/Image") { if (isRGBColorSpace(ctx, st.dict.get(PL.PDFName.of("ColorSpace")), 0)) { images++; has = true; } }
-      else if (sub === "/Form") {
-        const fr = asDict(ctx.lookup(st.dict.get(PL.PDFName.of("Resources")))) || res;
-        const n = countRGBOps(streamText(st), fr, ctx); ops += n;
-        has = resHas(fr, depth + 1) || n > 0;
+// ── One exhaustive RGB scan (1.76) ──────────────────────────────────────────
+// The census counted RGB image XObjects and rg / RG / sc operators and nothing
+// else, so a file whose RGB lived anywhere else read "no RGB in or out". This
+// walks every place colour can be declared: images (JPEG 2000 with no
+// /ColorSpace included), colour operators, inline images, shadings and
+// shading patterns, tiling patterns, soft-mask groups, transparency groups
+// that BLEND in RGB (everything inside is composited as RGB whatever its own
+// colour space), and spot / DeviceN colours whose alternate is RGB, and Lab.
+// Each object is judged once; a page "has RGB" when it or anything it draws
+// does. → { images, ops, extra: {jpx, inline, shading, group, spot, lab}, pageHas, pages }
+const RGB_EXTRA = { jpx: ["JPEG 2000 colour picture", "JPEG 2000 colour pictures"], inline: ["inline RGB picture", "inline RGB pictures"], shading: ["RGB gradient", "RGB gradients"],
+                    group: ["transparency group blending in RGB", "transparency groups blending in RGB"], spot: ["spot colour with an RGB alternate", "spot colours with an RGB alternate"], lab: ["Lab colour space", "Lab colour spaces"] };
+function rgbZero() { return { images: 0, ops: 0, extra: { jpx: 0, inline: 0, shading: 0, group: 0, spot: 0, lab: 0 } }; }
+function rgbTotal(c) { return c ? (c.images || 0) + (c.ops || 0) + Object.keys(RGB_EXTRA).reduce((n, k) => n + ((c.extra && c.extra[k]) || 0), 0) : 0; }
+function rgbAdd(a, b) { a.images += b.images || 0; a.ops += b.ops || 0; if (!a.extra) a.extra = rgbZero().extra; for (const k of Object.keys(RGB_EXTRA)) a.extra[k] += (b.extra && b.extra[k]) || 0; return a; }
+function rgbCopy(c) { return rgbAdd(rgbZero(), c || rgbZero()); }
+// "663 images, 1989 colour operators, 2 RGB gradients"
+function rgbWords(c) {
+  if (!c) return "";
+  const parts = [`${c.images} image${c.images === 1 ? "" : "s"}`, `${c.ops} colour operator${c.ops === 1 ? "" : "s"}`];
+  for (const k of Object.keys(RGB_EXTRA)) { const n = (c.extra && c.extra[k]) || 0; if (n) parts.push(`${n} ${RGB_EXTRA[k][n === 1 ? 0 : 1]}`); }
+  return parts.join(", ");
+}
+function rgbScan(doc, pageNos) {
+  const ctx = doc.context, nm = k => PL.PDFName.of(k), memo = new Map(), seenDict = new Map();
+  const c = rgbZero();
+  const dictOf = o => o instanceof PL.PDFStream ? o.dict : asDict(o);
+  const isRGB = cs => { try { return isRGBColorSpace(ctx, cs, 0); } catch (e) { return false; } };
+  const groupRGB = dict => {
+    const g = dict ? asDict(ctx.lookup(dict.get(nm("Group")))) : null;
+    return !!(g && String(g.get(nm("S")) || "") === "/Transparency" && isRGB(g.get(nm("CS"))));
+  };
+  // 0 = not colour, 1 = RGB-ish (or cannot tell), for a JPEG 2000 with no /ColorSpace
+  const jpxColour = st => {
+    try {
+      const b = st instanceof PL.PDFRawStream ? st.contents : st.getContents(), lim = Math.min(b.length - 12, 8192);
+      for (let i = 0; i < lim; i++) if (b[i] === 0x63 && b[i + 1] === 0x6F && b[i + 2] === 0x6C && b[i + 3] === 0x72) {
+        if (b[i + 4] !== 1) return 1;
+        const e = (b[i + 7] << 24) | (b[i + 8] << 16) | (b[i + 9] << 8) | b[i + 10];
+        return e === 17 || e === 12 ? 0 : 1;                      // 17 greyscale, 12 CMYK; 16 sRGB, 18 sYCC
       }
-      memo.set(key, has); any = any || has;
+    } catch (e) {}
+    return 1;
+  };
+  // a colour-space resource: spot / DeviceN over RGB, Lab
+  const csExtra = cs => {
+    const o = cs instanceof PL.PDFRef ? ctx.lookup(cs) : cs;
+    if (!(o instanceof PL.PDFArray) || o.size() < 1) return null;
+    const fam = String(o.get(0));
+    if (fam === "/Lab") return "lab";
+    if ((fam === "/Separation" || fam === "/DeviceN") && o.size() >= 3 && isRGB(o.get(2))) return "spot";
+    if ((fam === "/Indexed" || fam === "/I" || fam === "/Pattern") && o.size() >= 2) return csExtra(o.get(1));
+    return null;
+  };
+  const once = (ref, fn) => {
+    if (!(ref instanceof PL.PDFRef)) return fn();
+    const k = String(ref); if (memo.has(k)) return memo.get(k);
+    memo.set(k, false);                                            // cycle guard; settled below
+    const v = !!fn(); memo.set(k, v); return v;
+  };
+  const streamHas = (text, res) => {
+    if (!text) return false;
+    let has = false;
+    const n = countRGBOps(text, res, ctx); if (n) { c.ops += n; has = true; }
+    if (text.indexOf("BI") >= 0 && text.indexOf("ID") >= 0) {
+      const re = /(?:^|[\s>\]])BI\b([\s\S]{0,600}?)[\s>\]\/]ID[\s]/g; let m;
+      const cd = res ? asDict(ctx.lookup(res.get(nm("ColorSpace")))) : null;
+      while ((m = re.exec(text))) {
+        const mm = m[1].match(/\/(?:CS|ColorSpace)\s*\/([^\s\/<>\[\]()]+)/); if (!mm) continue;
+        const name = mm[1];
+        if (name === "RGB" || name === "DeviceRGB" || name === "CalRGB" || (cd && isRGB(cd.get(nm(name))))) { c.extra.inline++; has = true; }
+      }
     }
+    return has;
+  };
+  const shadingHas = sh => { const d = dictOf(sh); if (d && isRGB(d.get(nm("ColorSpace")))) { c.extra.shading++; return true; } return false; };
+  const formHas = (st, res, depth) => {
+    if (!(st instanceof PL.PDFStream)) return false;
+    const fr = asDict(ctx.lookup(st.dict.get(nm("Resources")))) || res;
+    let has = false;
+    if (groupRGB(st.dict)) { c.extra.group++; has = true; }
+    if (streamHas(streamText(st), fr)) has = true;
+    if (resHas(fr, depth + 1)) has = true;
+    return has;
+  };
+  const resHas = (res, depth) => {
+    if (!res || depth > 12) return false;
+    if (seenDict.has(res)) return seenDict.get(res);
+    seenDict.set(res, false);
+    let any = false;
+    const each = (key, fn) => { const dd = asDict(ctx.lookup(res.get(nm(key)))); if (dd) for (const [, v] of dd.entries()) { try { if (fn(v)) any = true; } catch (e) { /* one unreadable entry is not a verdict */ } } };
+    each("XObject", ref => once(ref, () => {
+      const st = ctx.lookup(ref); if (!(st instanceof PL.PDFStream)) return false;
+      const sub = String(st.dict.get(nm("Subtype")) || "");
+      if (sub === "/Form") return formHas(st, res, depth);
+      if (sub !== "/Image" || String(st.dict.lookup(nm("ImageMask")) || "") === "true") return false;
+      const cs = st.dict.get(nm("ColorSpace"));
+      if (cs) { if (isRGB(cs)) { c.images++; return true; } const x = csExtra(cs); if (x) { c.extra[x]++; return true; } return false; }
+      const f = st.dict.lookup(nm("Filter")); const fs = !f ? "" : f instanceof PL.PDFArray ? f.asArray().map(String).join(" ") : String(f);
+      if (/JPXDecode/.test(fs) && jpxColour(st)) { c.extra.jpx++; return true; }
+      return false;
+    }));
+    each("Shading", v => once(v, () => shadingHas(ctx.lookup(v))));
+    each("Pattern", v => once(v, () => {
+      const p = ctx.lookup(v), d = dictOf(p); if (!d) return false;
+      const pt = d.lookup(nm("PatternType")); const ptn = pt && typeof pt.asNumber === "function" ? pt.asNumber() : 0;
+      if (ptn === 2) return shadingHas(ctx.lookup(d.get(nm("Shading"))));
+      if (p instanceof PL.PDFStream) { const pr = asDict(ctx.lookup(d.get(nm("Resources")))) || res; const a = streamHas(streamText(p), pr), b = resHas(pr, depth + 1); return a || b; }
+      return false;
+    }));
+    each("ExtGState", v => once(v, () => {
+      const g = asDict(ctx.lookup(v)); const sm = g ? asDict(ctx.lookup(g.get(nm("SMask")))) : null; if (!sm) return false;
+      const gref = sm.get(nm("G")); return once(gref, () => formHas(ctx.lookup(gref), res, depth + 1));
+    }));
+    each("ColorSpace", v => once(v, () => { const x = csExtra(v); if (x) { c.extra[x]++; return true; } return false; }));
+    seenDict.set(res, any);
     return any;
   };
-  const pageHas = doc.getPages().map(pg => {
-    const res = pageResources(pg.node);
-    const n = countRGBOps(pageContentText(pg), res, ctx); ops += n;
-    return resHas(res, 0) || n > 0;
+  const pages = doc.getPages();
+  const list = pageNos && pageNos.length ? [...new Set(pageNos)].filter(n => pages[n - 1]) : pages.map((_, i) => i + 1);
+  const pageHas = list.map(pno => {
+    const pg = pages[pno - 1], res = pageResources(pg.node);
+    let has = false;
+    if (groupRGB(pg.node)) { c.extra.group++; has = true; }
+    if (streamHas(pageContentText(pg), res)) has = true;
+    if (resHas(res, 0)) has = true;
+    return has;
   });
-  return { images, ops, pageHas };
+  return { ...c, pageHas, pages: list.length };
 }
+// The census of an imposed output, with which sheet sides still reach RGB.
+function rgbCensusSides(doc) { return rgbScan(doc); }
 // "on the back sides only (332 of 332)" — the operator's question is which
 // side, not how many objects.
 function rgbSideWords(sides) {
@@ -5804,23 +5919,7 @@ function rgbSideWords(sides) {
   return "";
 }
 // RGB on the given pages only (the census of a whole file is rgbCensus).
-function rgbCensusPages(doc, pageNos) {
-  const ctx = doc.context, pages = doc.getPages(), seen = new Set();
-  let images = 0, ops = 0;
-  const visit = (res, depth) => {
-    const xo = res ? asDict(ctx.lookup(res.get(PL.PDFName.of("XObject")))) : null;
-    if (!xo || depth > 8) return;
-    for (const [, ref] of xo.entries()) {
-      const key = String(ref); if (seen.has(key)) continue; seen.add(key);
-      const st = ctx.lookup(ref); if (!(st instanceof PL.PDFStream)) continue;
-      const sub = String(st.dict.get(PL.PDFName.of("Subtype")) || "");
-      if (sub === "/Image") { if (isRGBColorSpace(ctx, st.dict.get(PL.PDFName.of("ColorSpace")), 0)) images++; }
-      else if (sub === "/Form") { const fr = asDict(ctx.lookup(st.dict.get(PL.PDFName.of("Resources")))) || res; ops += countRGBOps(streamText(st), fr, ctx); visit(fr, depth + 1); }
-    }
-  };
-  for (const pno of [...new Set(pageNos)]) { const pg = pages[pno - 1]; if (!pg) continue; const res = pageResources(pg.node); ops += countRGBOps(pageContentText(pg), res, ctx); visit(res, 0); }
-  return { images, ops };
-}
+function rgbCensusPages(doc, pageNos) { return rgbScan(doc, pageNos && pageNos.length ? pageNos : [0]); }
 // How the RECORDS go onto the sheet (1.71). The master repeats under every
 // record whatever this says; "repeat" is not a record style, so it reads gang.
 // A page rule (1.72, generalised 1.73): a dropdown for all / odd / even
@@ -5914,6 +6013,7 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
   // callers do, and embedPage throws at save time without it.
   ensurePageContents(mdoc); if (bdoc) ensurePageContents(bdoc); ensurePageContents(vdoc);
   const total = vdoc.getPageCount();
+  let rgbDropped = null; try { rgbDropped = rgbCensus(vdoc); } catch (e) { rgbDropped = null; }   // before K-only / Black only touch it
   const rc = vdpRecordCount(v.front, v.back, total);
   if (rc.errors.length) throw new Error("Variable data: " + rc.errors.join("; ") + ".");
   const twoSided = rc.twoSided || +spec.sides === 2;
@@ -6016,7 +6116,7 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
     + (stripped && stripped.kOps ? ` Neutral RGB set to black-only (DeviceGray): ${stripped.kOps} colour operator${stripped.kOps === 1 ? "" : "s"} — black type prints with black toner alone.` : "")
     + (grayRep ? ` BLACK ONLY on the ${gsel === "both" ? "front and back" : gsel} variable pages: ${grayRep.jpeg + grayRep.pixels + grayRep.palette} picture${grayRep.jpeg + grayRep.pixels + grayRep.palette === 1 ? "" : "s"} converted to greyscale at ${grayRep.jpeg + grayRep.pixels + grayRep.palette === 1 ? "its" : "their"} own resolution`
         + (grayRep.jpeg ? ` (${grayRep.jpeg} JPEG${grayRep.jpeg === 1 ? "" : "s"} with the colour channels removed and no recompression, ${(grayRep.before / 1048576).toFixed(1)} → ${(grayRep.after / 1048576).toFixed(1)} MB${grayRep.pixels ? `; ${grayRep.pixels} re-stored without loss` : ""}${grayRep.palette ? `; ${grayRep.palette} by palette` : ""})` : "")
-        + `, ${stripped ? stripped.gOps : 0} colour operator${stripped && stripped.gOps === 1 ? "" : "s"} set to grey — ${gsel === "both" ? "the variable content prints" : "that side's variable content prints"} with black toner alone; the master keeps its colour.${n < rc.pieces ? " (Preview: the previewed records only.)" : ""}` : "")
+        + `, ${stripped ? stripped.gOps : 0} colour operator${stripped && stripped.gOps === 1 ? "" : "s"} set to grey${stripped && stripped.gGroups ? `, ${stripped.gGroups} RGB blend group${stripped.gGroups === 1 ? "" : "s"} set to blend in grey` : ""} — ${gsel === "both" ? "the variable content prints" : "that side's variable content prints"} with black toner alone; the master keeps its colour.${n < rc.pieces ? " (Preview: the previewed records only.)" : ""}` : "")
     + (ocHidden ? ` ${ocHidden} hidden layer${ocHidden === 1 ? "" : "s"} kept hidden.` : "")
     + (unusedMaster > 0 ? ` Master pages ${twoSided && !bdoc ? 3 : 2}–${mdoc.getPageCount()} are not used.` : "")
     + (n < rc.pieces ? (firstRun ? ` Preview: the first ${n} records merged.` : ` Preview: ${n} records merged — the ones on the previewed sheets (${d(recs.map(x => x + 1))}).`) : ""));
@@ -6031,9 +6131,9 @@ async function vdpMergeBytes(masterBytes, backBytes, vdpBytes, spec, pick) {
     if (gl.inline) left.push(`${gl.inline} page${gl.inline === 1 ? "" : "s"} carrying an inline image`);
     if (left.length) notes.push(`⚠ BLACK ONLY is incomplete — still in colour on the chosen variable pages: ${left.join("; ")}. Those will print with colour toner; use "Force greyscale print on pages" for a page that must be black only whatever it holds.`);
   }
-  let rgb = { images: 0, ops: 0 };
-  try { rgb = grayPages.length ? rgbCensusPages(vdoc, [...usedPages.filter(pn => !grayPages.includes(pn)), ...grayDone]) : rgbCensus(vdoc); } catch (e) { rgb = { images: 0, ops: 0, unknown: true }; }
-  return { bytes, pieces: n, total: rc.pieces, capped: n < rc.pieces, recs, twoSided, notes, fontsMissing, stripped, rgb, gray: grayRep ? { side: gsel, ...grayRep, ops: stripped ? stripped.gOps : 0 } : null,
+  let rgb = rgbZero();
+  try { rgb = grayPages.length ? rgbCensusPages(vdoc, [...usedPages.filter(pn => !grayPages.includes(pn)), ...grayDone]) : rgbCensus(vdoc); } catch (e) { rgb = { ...rgbZero(), unknown: true }; }
+  return { bytes, pieces: n, total: rc.pieces, capped: n < rc.pieces, recs, twoSided, notes, fontsMissing, stripped, rgb, rgbDropped, gray: grayRep ? { side: gsel, ...grayRep, ops: stripped ? stripped.gOps : 0 } : null,
            slug: `VDP ${rc.pieces} records${blend === PL.BlendMode.Multiply ? " multiply" : ""}${gsel ? ` K-only ${gsel}` : ""}` };
 }
 
@@ -6142,16 +6242,9 @@ function countRGBOps(text, res, ctx) {
   }
   return n;
 }
-// → { images, ops, pages }: RGB image XObjects and RGB colour operators across
-// every page and every form reachable from one, each XObject counted once.
-function rgbCensus(doc) {
-  const ctx = doc.context; let images = 0, ops = 0;
-  forEachXObject(doc,
-    (st) => { if (isRGBColorSpace(ctx, st.dict.get(PL.PDFName.of("ColorSpace")), 0)) images++; },
-    (st, res) => { ops += countRGBOps(streamText(st), res, ctx); });
-  for (const page of doc.getPages()) ops += countRGBOps(pageContentText(page), pageResources(page.node), ctx);
-  return { images, ops, pages: doc.getPageCount() };
-}
+// → { images, ops, extra, pageHas, pages }: every kind of RGB in the document
+// (rgbScan), each object counted once.
+function rgbCensus(doc) { return rgbScan(doc); }
 // → { total, flat, blank, allFlat, byProducer, producer }. A page is "flat"
 // when its only painting is one image XObject drawn once with no text and no
 // vector paint — what a canvas → JPEG → jsPDF proof looks like, and what a
@@ -6230,7 +6323,7 @@ function imposedFilename(spec, layout) {
 }
 
 // Engine surface for headless tests / console debugging
-window.__ppsImpose = { rgbCensusSides, rgbSideWords, parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, jpegLumaOnly, grayImagesOnPages, rgbCensusPages, vdpPlanRecords, vdpLayoutHint, vdpSheetsPerSet, vdpModeOf, stripWhiteFills, uploadPdfToOrder, marksTrimCandidates, confirmCropMarks, detectMarksTrim };
+window.__ppsImpose = { rgbScan, rgbWords, rgbTotal, rgbCensus, rgbCensusSides, rgbSideWords, parseSeq, imposePdf, computeLayout, flatImp, stickerImp, parseManifest, specFromRow, imposedFilename, detectTrim, inspectPdfThreats, sanitizePdf, sha256Hex, approvalState, BOOK_CALCS, isBoundCalc, isBookCalc, loadPdf, convertAlphaMasks, flattenVectorMasks, inpaintFMM, healTexture, applyStrokes, healPagesBytes, renderPageRaw, blankRuleItems, insertBlankPagesBytes, slipTargets, insertSlipsheets, inspectFlatProof, rgbCensus, carryOutputIntents, approvalNote, vdpMergeBytes, vdpPageList, vdpRecordCount, jpegLumaOnly, grayImagesOnPages, rgbCensusPages, vdpPlanRecords, vdpLayoutHint, vdpSheetsPerSet, vdpModeOf, stripWhiteFills, uploadPdfToOrder, marksTrimCandidates, confirmCropMarks, detectMarksTrim };
 
 // ═══════════════════════════════════════════════════════════════
 // UI
@@ -7858,7 +7951,7 @@ function App() {
   // 60-sheet book — and the result is flagged `preview`. "Impose all", Download
   // and Send to Drive run the same job uncapped. Returns the result (or null).
   const PREVIEW_SHEETS = 2;
-  const runImpose = (full) => {
+  const runImpose = (full, sheets) => {
     const ganging = gangFiles.length >= 2;
     if ((!art && !ganging) || (!layoutInfo.layout && !layoutInfo.pb)) { ++genSeq.current; setResult(null); setBusy(false); setProg(null); return Promise.resolve(null); }
     const seq = ++genSeq.current;
@@ -7868,7 +7961,7 @@ function App() {
       lastStageRef.current = label;
       setProg(p => ({ label, pct: Math.max(p ? p.pct : 0, Math.round(frac * 100)) }));
     };
-    const runSpec0 = full ? debSpec : { ...debSpec, previewSheets: PREVIEW_SHEETS };
+    const runSpec0 = full ? debSpec : { ...debSpec, previewSheets: sheets >= 1 ? Math.floor(sheets) : PREVIEW_SHEETS };
     const runSpec = runSpec0.vdp && vdpArt ? { ...runSpec0, vdp: { ...runSpec0.vdp, bytes: vdpArt.bytes } } : runSpec0;
     return imposePdf(art ? art.bytes : null, (debSpec.calc === "perfect-bound" || debSpec.sides === 2) ? (backArt && backArt.bytes) : null, runSpec,
               ganging ? gangFiles.map(g => ({ bytes: g.bytes, name: g.name, slots: g.slots === "" ? null : +g.slots })) : null, onProgress)
@@ -7914,6 +8007,23 @@ function App() {
     if (cur && !cur.preview) return cur;
     const full = await runImpose(true);
     return partOf(full, i);
+  };
+
+  // Test run (1.76): impose only the first N sheets and download them — a
+  // press test without waiting for the whole job. The file is named
+  // _TEST<n>of<total> so it can never pass for the job, and it is a download
+  // only: Send to Drive always files the whole run. Sheet sequence, slipsheets
+  // and blank sheets belong to the full run and are not in a test.
+  const [testN, setTestN] = useState("5");
+  const downloadTest = async () => {
+    const n = Math.floor(+testN);
+    if (!(n >= 1)) { setError("Test run: type how many sheets to impose (1 or more)."); return; }
+    const res = await runImpose(false, n);
+    const r = partOf(res, viewIdx); if (!r) return;
+    const name = r.preview ? r.filename.replace(/\.pdf$/i, `_TEST${r.preview.shown}of${r.preview.total}.pdf`) : r.filename;
+    dlBytes(r.bytes, name);
+    setNotice(r.preview ? `Test file downloaded: the first ${r.preview.shown} of ${r.preview.total} sheets (${name}). The job itself is not imposed yet — Download or Send to Drive runs all ${r.preview.total}.`
+                        : `The job has no more than ${n} sheet${n === 1 ? "" : "s"}, so the whole run was imposed and downloaded (${name}).`);
   };
 
   // Auto-regenerate the imposed PDF (preview-sized) when spec or art changes
@@ -8361,13 +8471,13 @@ function App() {
     else pill("appr", "unknown", activeOrder ? "order predates approval hashes" : "no order to check against", "Approval");
     const src = viewRes && viewRes.rgbCensus ? viewRes.rgbCensus.source : null;
     if (art.flatProof) pill("col", "err", "flattened proof — RGB pixels", "Colour");
-    else if (viewRes && viewRes.rgbLeak) pill("col", "err", `RGB added by this run (${viewRes.rgbLeak.images} image${viewRes.rgbLeak.images === 1 ? "" : "s"}, ${viewRes.rgbLeak.ops} operator${viewRes.rgbLeak.ops === 1 ? "" : "s"})`, "Colour");
+    else if (viewRes && viewRes.rgbLeak) pill("col", "err", `RGB added by this run (${rgbWords(viewRes.rgbLeak)})`, "Colour");
     else if (src) {
-      const outC = viewRes.rgbCensus.output, nOut = outC.images + outC.ops, nSrc = src.images + src.ops;
+      const outC = viewRes.rgbCensus.output, nOut = rgbTotal(outC), nSrc = rgbTotal(src);
       const where = rgbSideWords(viewRes.rgbCensus.sides), pv = viewRes.preview ? " · previewed sheets" : "";
       if (!nSrc && !nOut) pill("col", "ok", "no RGB in or out", "Colour", { "data-truth-rgb": "none" });
-      else if (!nOut) pill("col", "ok", `no RGB in this file — the source's was converted (${src.images} image${src.images === 1 ? "" : "s"}, ${src.ops} operator${src.ops === 1 ? "" : "s"})${pv}`, "Colour", { "data-truth-rgb": "converted" });
-      else pill("col", "warn", `RGB in this file ${where || ""} — ${outC.images} image${outC.images === 1 ? "" : "s"}, ${outC.ops} operator${outC.ops === 1 ? "" : "s"}${pv}`, "Colour",
+      else if (!nOut) pill("col", "ok", `no RGB in this file — the source's was converted (${rgbWords(src)})${pv}`, "Colour", { "data-truth-rgb": "converted" });
+      else pill("col", "warn", `RGB in this file ${where || ""} — ${rgbWords(outC)}${pv}`, "Colour",
                 { "data-truth-rgb": viewRes.rgbCensus.sides && viewRes.rgbCensus.sides.duplex ? (viewRes.rgbCensus.sides.front && viewRes.rgbCensus.sides.back ? "both" : viewRes.rgbCensus.sides.front ? "front" : "back") : "some" });
     }
     else pill("col", "unknown", "checked when imposed", "Colour");
@@ -8394,7 +8504,7 @@ function App() {
   if (layoutInfo.error && !lay) F("fail", "No layout", layoutInfo.error);
   if (art && appr === "mismatch") F("fail", "Not the approved file", `This file hashes ${art.approval.got.slice(0, 12)}… but the customer approved ${art.approval.want.slice(0, 12)}…. It can still be imposed; the output carries _UNAPPROVED.`);
   if (art && art.flatProof) F("fail", "Flattened proof", `A rasterised copy, not the customer's artwork: ${art.flatProof.byProducer ? "producer " + art.flatProof.producer : art.flatProof.flat + " of " + art.flatProof.total + " pages are a single image"}. Live type, CMYK builds and spot colours are gone. Use the raw upload from the job strip.`);
-  if (viewRes && viewRes.rgbLeak) F("fail", "RGB added by this run", `The output carries RGB the source did not: ${viewRes.rgbLeak.images} image(s), ${viewRes.rgbLeak.ops} operator(s). Retouch, Rasterise and greyscale render RGB until the CMYK render exists.`);
+  if (viewRes && viewRes.rgbLeak) F("fail", "RGB added by this run", `The output carries RGB the source did not: ${rgbWords(viewRes.rgbLeak)}. Retouch, Rasterise and greyscale render RGB until the CMYK render exists.`);
   if (viewRes && viewRes.fontsMissing && viewRes.fontsMissing.length) F("fail", "Fonts not embedded — override in force", viewRes.fontsMissing.join(", ") + ". Fiery substitutes a face and text can re-wrap; the file is flagged _FONTS.");
   if (viewLay && viewLay.overflow) F("fail", "Block overflows the sheet", `${viewLay.overflow.w.toFixed(2)} × ${viewLay.overflow.h.toFixed(2)}″ against ${viewLay.overflow.boundW} × ${viewLay.overflow.boundH}″ printable — laid out centred, the outer pieces print cut short. Flagged OVERFLOW.`);
   if (art && art.threats && art.threats.length) F("fail", "Active content in the file", art.threats.join(" · ") + " — stripped from the output; open only the CLEAN copy.");
@@ -8416,8 +8526,8 @@ function App() {
   if (lay && parityOk) F("pass", "Placed = priced", `${lay.booklet ? `${lay.booklet.spreadsPerSide} spreads/side` : `${lay.imp}-up`} on ${lay.sheet.label}, as the calculator priced it.`);
   if (art && !(art.threats && art.threats.length)) F("pass", "No active content", "No JavaScript, launch actions, attachments or form fields in the file.");
   if (viewRes && !(viewRes.fontsMissing && viewRes.fontsMissing.length)) F("pass", "Fonts embedded", "Every font the output uses is embedded, or is one of the standard 14.");
-  if (viewRes && viewRes.rgbCensus && !viewRes.rgbLeak && viewRes.rgbCensus.source.images + viewRes.rgbCensus.source.ops === 0) F("pass", "No RGB in or out", "Neither the source nor the output carries an RGB image or colour operator.");
-  else if (viewRes && viewRes.rgbCensus && !viewRes.rgbLeak && viewRes.rgbCensus.output.images + viewRes.rgbCensus.output.ops === 0) F("pass", "No RGB in this file", "The source carried RGB; every bit of it was converted to greyscale before imposing.");
+  if (viewRes && viewRes.rgbCensus && !viewRes.rgbLeak && rgbTotal(viewRes.rgbCensus.source) === 0 && rgbTotal(viewRes.rgbCensus.output) === 0) F("pass", "No RGB in or out", "Neither the source nor the output carries an RGB image or colour operator.");
+  else if (viewRes && viewRes.rgbCensus && !viewRes.rgbLeak && rgbTotal(viewRes.rgbCensus.output) === 0) F("pass", "No RGB in this file", "The source carried RGB; every bit of it was converted to greyscale before imposing.");
   const outFlags = viewRes ? (viewRes.filename.match(/_(FLATPROOF|RGB|RAW|OVERFLOW|RETOUCHED|FONTS|UNAPPROVED)(?=[_.])/g) || []).map(x => x.slice(1)) : [];
   const apprWords = { verified: "verified — the approved bytes", raw: "raw upload (not the approved print file)", mismatch: "NOT the approved file", unverifiable: "cannot be checked (no HTTPS)", unbound: "order predates approval hashes" };
   const GAC = sheetCtx();
@@ -9430,7 +9540,7 @@ function App() {
             <div className="grp" style={{ fontSize: 12, color: "var(--bp-dim)", gap: 8 }}>
               {viewLay && viewLay.overflow && <span className="imp-badge err" data-overflow title="The block is larger than the printable area — laid out as asked and centred; the outer pieces print cut short.">OVERFLOW {viewLay.overflow.offLong > EPS ? `${viewLay.overflow.offLong.toFixed(2)}″ WIDE` : ""}{viewLay.overflow.offLong > EPS && viewLay.overflow.offShort > EPS ? " · " : ""}{viewLay.overflow.offShort > EPS ? `${viewLay.overflow.offShort.toFixed(2)}″ TALL` : ""}</span>}
               {viewRes && viewRes.flatProof && <span className="imp-badge err" data-flatproof title="The source is a rasterised proof (jsPDF / one image per page): the press gets RGB pixels. Impose the raw upload instead.">FLAT PROOF</span>}
-              {viewRes && viewRes.rgbLeak && <span className="imp-badge err" data-rgbleak title={`The output carries RGB the source did not have: ${viewRes.rgbLeak.images} image(s), ${viewRes.rgbLeak.ops} operator(s).`}>RGB ADDED</span>}
+              {viewRes && viewRes.rgbLeak && <span className="imp-badge err" data-rgbleak title={`The output carries RGB the source did not have: ${rgbWords(viewRes.rgbLeak)}.`}>RGB ADDED</span>}
               {art && art.approval && art.approval.state === "raw" && <span className="imp-badge warn" data-raw title="This is the customer's raw upload, not the print file they approved — their proof transforms are not in it.">RAW UPLOAD</span>}
               {viewRes && viewRes.retouched && <span className="imp-badge warn" data-retouched title={viewRes.retouched + " — spot-healed pages are rasterised at 300 DPI; this is not the file the customer approved. The filename carries _RETOUCHED."}>RETOUCHED</span>}
               {parityBadge}
@@ -9452,6 +9562,11 @@ function App() {
                   </>
                 )}
                 <button className="imp-btn tb" data-download style={{ fontWeight: 700 }} disabled={busy} onClick={async () => { const r = await ensureFull(viewIdx); if (r) dlBytes(r.bytes, r.filename); }}>{viewRes.preview ? "⬇ Impose all & download" : `⬇ Download ${viewRes.filename}`}</button>
+                <span data-test-run style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="Impose only the first N sheets and download them — a quick press test. The file is named _TEST so it cannot pass for the job; sheet sequence, slipsheets and blank sheets are part of the full run only.">
+                  <button className="imp-btn tb" data-test-download disabled={busy} onClick={downloadTest}>⬇ Test: first</button>
+                  <input type="number" min="1" step="1" value={testN} data-test-n onChange={e => setTestN(e.target.value)} onKeyDown={e => { if (e.key === "Enter") downloadTest(); }} style={{ width: 58, padding: "4px 6px", fontSize: 12 }} />
+                  <span style={{ fontSize: 11.5, color: "var(--bp-dim)" }}>sheet{+testN === 1 ? "" : "s"}</span>
+                </span>
                 {CFG && activeOrder && (
                   <button className="imp-btn tb" disabled={uploadState[viewRes.filename] === "uploading" || uploadState[viewRes.filename] === "done"} onClick={() => sendToDrive(viewRes)}>
                     {uploadState[viewRes.filename] === "uploading" ? `Uploading… ${upPct[viewRes.filename] || 0}%` : uploadState[viewRes.filename] === "done" ? "✓ Filed to Drive" : "📁 Send to order's Drive folder"}

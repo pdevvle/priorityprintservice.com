@@ -743,6 +743,72 @@ download the imposed PDF. Useful for testing and one-off jobs.
     prints 13×19″", viewport taller than wide. Harness: `cases_port.json`,
     `ui_port.mjs`.
 
+  ### The colour scan looks everywhere; Test: first N sheets (1.76)
+
+  Owner, on 1.75: "says no RGB in or out when in fact both have it." Then: "Add feature
+  to impose and download xxx number of sheets so I can test faster."
+
+  **Why it could say that.** The census counted two things — image XObjects whose
+  `/ColorSpace` is RGB, and `rg / RG / sc / scn` operators — and a PDF can carry RGB in
+  eight other places. A file whose RGB lived only in those read "no RGB in or out". And
+  for a variable-data job the "source" figure was taken *after* the tool's own K-only
+  and Black-only conversions, so a browser print (RGB by construction) read "no RGB in".
+
+  **`rgbScan(doc, pageNos?)`** now does all of it in one walk, each object judged once
+  (memo per indirect object and per resource dictionary), returning
+  `{images, ops, extra: {jpx, inline, shading, group, spot, lab}, pageHas, pages}`:
+
+  | Where | Counted as |
+  |---|---|
+  | image XObject, RGB colour space | `images` |
+  | `rg RG`, `sc scn` under an RGB space (page, form, tiling pattern, soft-mask group) | `ops` |
+  | JPEG 2000 image with no `/ColorSpace` (the colour is in the JP2: `colr` 16 / 18 / not readable) | `extra.jpx` |
+  | inline image (`BI … /CS /RGB`, or a named RGB space) | `extra.inline` |
+  | `/Shading` resource or shading pattern in RGB | `extra.shading` |
+  | transparency `/Group` whose `/CS` is RGB, on a page or a form | `extra.group` |
+  | Separation / DeviceN whose alternate is RGB | `extra.spot` |
+  | Lab | `extra.lab` |
+
+  `rgbCensus`, `rgbCensusPages` and `rgbCensusSides` are views of it; `rgbWords()` phrases
+  a count ("12 images, 168 colour operators, 2 RGB gradients"); `rgbTotal()` is the sum
+  every test of "any RGB?" now uses.
+
+  **An RGB blend group is the one that matters most.** A page or form stated as blending
+  in RGB composites everything inside it as RGB — DeviceGray type and CMYK pictures
+  included — so black-only objects reach the press as RGB. The report says so by name,
+  and on a page made Black only the group is rewritten to blend in DeviceGray
+  (`grayGroup()` in `stripWhiteFills`, a fresh dict, never a shared one edited in place;
+  counted in the BLACK ONLY note).
+
+  **The source is described as dropped.** `dropRGB` (master + back + the variable file
+  censused before any conversion, `vdpMergeBytes().rgbDropped`) is what the readout calls
+  the source; `srcRGB` (after our conversions) is kept only to decide whether a pass
+  *added* RGB. Readout: `no RGB in or out` · `no RGB in this file — the source's was
+  converted (12 images, 168 colour operators)` · `RGB in this file on the BACK sides
+  only (6 of 6); the fronts carry none — …`.
+
+  **Test: first N sheets.** A number box and button beside Download (`data-test-n`,
+  `data-test-download`; Enter runs it): `runImpose(false, n)` caps the run at N sheets
+  (`spec.previewSheets = n`, so a variable-data run merges exactly the records those
+  sheets hold) and downloads it as `…_TEST<n>of<total>.pdf`. It is a download only — Send
+  to Drive always files the whole run — and sheet sequence / slipsheets / blank sheets
+  are not in it. Asking for more sheets than the job has gives the whole job under its
+  real name; Download afterwards still imposes everything.
+
+  **Verified.** `ui_rgb176.mjs` (23): a hand-built document per kind — each found where
+  images + operators = 0; grey / CMYK-black and a greyscale JPEG 2000 not called RGB; a
+  master whose only RGB is a gradient and an RGB group no longer reads "no RGB in or
+  out"; the browser-print variable job reads "the source's was converted"; test files of
+  3 and 2 sheets with the right page counts and names. `rgb_exhaust.py` (an independent
+  pymupdf scan of every object) agrees with the tool on the owner's earlier job: nothing
+  RGB in the Black only outputs. `reg171.mjs`: content streams identical to 1.75.
+
+  **Not established:** which kind the owner's current file carries — it has not been
+  seen. The readout will now name it.
+
+  **Rule: "none" is a claim about everywhere colour can be declared; a census of two
+  places may only ever say "none found in images or operators".**
+
   ### The Colour readout describes the download, side by side (1.75)
 
   Owner, after using a black-only setting: "I applied that setting and the download was
