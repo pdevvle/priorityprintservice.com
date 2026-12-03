@@ -293,7 +293,7 @@
 </style>
 </head>
 <body>
-<div class="imp-build">BUILD 2026-12-01 20:00 UTC · IMPOSE-V1.77</div>
+<div class="imp-build">BUILD 2026-12-03 18:00 UTC · IMPOSE-V1.78</div>
 <div id="pps-impose-root"></div>
 <script type="text/babel">
 // PRIORITY PRINT SERVICE — Auto-Imposition Tool v1
@@ -6472,12 +6472,13 @@ function Check({ checked, onChange, label, hint, disabled, style, dataAttr }) {
   );
 }
 
-function DropZone({ label, sub, accept, onFiles, fileName }) {
+function DropZone({ label, sub, accept, onFiles, fileName, compact }) {
   const [over, setOver] = useState(false);
   const inputRef = useRef(null);
   const handle = files => { if (files && files.length) onFiles(Array.from(files)); };
   return (
-    <div className={"imp-drop" + (over ? " over" : "")}
+    <div className={"imp-drop" + (over ? " over" : "")} data-drop-compact={compact && fileName ? "1" : undefined} title={compact && fileName ? sub : undefined}
+      style={compact && fileName ? { padding: "8px 12px", display: "flex", gap: 10, alignItems: "baseline", justifyContent: "center", flexWrap: "wrap" } : undefined}
       onClick={() => inputRef.current && inputRef.current.click()}
       onDragOver={e => { e.preventDefault(); setOver(true); }}
       onDragLeave={() => setOver(false)}
@@ -6487,7 +6488,7 @@ function DropZone({ label, sub, accept, onFiles, fileName }) {
       <div style={{ fontSize: 14, fontWeight: 700, color: fileName ? "var(--green)" : "#e8eaf0" }}>
         {fileName || label}
       </div>
-      <div style={{ fontSize: 11.5, color: "var(--bp-faint)", marginTop: 4 }}>{sub}</div>
+      <div style={{ fontSize: 11.5, color: "var(--bp-faint)", marginTop: compact && fileName ? 0 : 4 }}>{compact && fileName ? "drop or click to replace" : sub}</div>
     </div>
   );
 }
@@ -7009,7 +7010,7 @@ function OrderQueue({ rows, err, onLoad, busyId, onStatus, onHide, rowBusy }) {
   if (!rows.length) return <div style={{ color: "var(--bp-faint)", fontSize: 13 }}>No recent orders with Drive artwork found.</div>;
   return (
     <table className="imp-q">
-      <thead><tr><th>Order</th><th>Job</th><th>Spec</th><th>Artwork</th><th>Imposition</th><th>Order status</th><th></th></tr></thead>
+      <thead><tr><th style={{ position: "sticky", left: 0, background: "var(--bp-surface)", zIndex: 1 }}></th><th>Order</th><th>Job</th><th>Spec</th><th>Artwork</th><th>Imposition</th><th>Order status</th><th></th></tr></thead>
       <tbody>
         {rows.map(r => {
           const key = r.order_id + ":" + r.item_id;
@@ -7022,6 +7023,19 @@ function OrderQueue({ rows, err, onLoad, busyId, onStatus, onHide, rowBusy }) {
           const orderBusy = rowBusy === String(r.order_id);
           return (
             <tr key={key}>
+              {/* The button that pulls in this order's artwork and its spec comes
+                  FIRST and is pinned to the left edge. It used to be the last
+                  cell of a table wider than a laptop frame, so it sat behind a
+                  sideways scroll — "there is no impose button" (owner, 2026-12-03). */}
+              <td style={{ whiteSpace: "nowrap", position: "sticky", left: 0, background: "var(--bp-surface)", zIndex: 1 }}>
+                {specOk && artOk && !bookish
+                  ? <button className="imp-btn" data-row-load style={{ padding: "6px 12px", fontSize: 12 }} title="Pull this order's artwork from its Drive folder and its size, sides and quantity from the order, and impose it"
+                      disabled={!!busyId} onClick={() => onLoad(r, pick)}>
+                      {busyId === key ? "Loading…" : r.imposed ? "↻ Load again" : "⤓ Load art + spec"}
+                    </button>
+                  : <span style={{ fontSize: 11, color: "var(--bp-faint)" }} data-row-noload title={bookish ? "Coupon books are not imposed here yet" : !specOk ? "The order's product or size could not be read — see Order metadata reference" : driveErr ? "The Drive folder could not be listed — Refresh" : "No PDF, JPEG or PNG in the order's Drive folder"}>
+                      {bookish ? "not supported" : !specOk ? "no spec" : driveErr ? "Drive error" : "no artwork"}</span>}
+              </td>
               <td><a href={r.folder_url} target="_blank" rel="noreferrer" style={{ color: "var(--bp-info)" }}>#{r.order_id}</a></td>
               <td style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.job_name || r.product || "—"}</td>
               <td style={{ fontSize: 12 }}>{r.calc || "?"} · {r.long_edge}×{r.short_edge}″ · {isBookCalc(r.calc) ? "booklet" : r.sides === 2 ? "2-sided" : "1-sided"} · qty {r.qty}</td>
@@ -7055,13 +7069,9 @@ function OrderQueue({ rows, err, onLoad, busyId, onStatus, onHide, rowBusy }) {
                   {!STATUSES["wc-" + r.status] && <option value={"wc-" + r.status}>{r.status_label || r.status}</option>}
                 </select>
               </td>
-              <td style={{ whiteSpace: "nowrap" }}>{specOk && artOk && !bookish &&
-                <button className="imp-btn sec" style={{ padding: "6px 12px", fontSize: 12 }}
-                  disabled={busyId === key} onClick={() => onLoad(r, pick)}>
-                  {busyId === key ? "Working…" : r.imposed ? "Re-impose" : "Impose"}
-                </button>}
+              <td style={{ whiteSpace: "nowrap" }}>
                 <button className="imp-btn sec" title={r.hidden ? "Put this order back on the queue" : "Park this order — visibility only, nothing about the order changes"}
-                  style={{ padding: "6px 9px", fontSize: 12, marginLeft: 6 }}
+                  style={{ padding: "6px 9px", fontSize: 12 }}
                   disabled={orderBusy} onClick={() => onHide(r, !r.hidden)}>
                   {orderBusy ? "…" : r.hidden ? "Unhide" : "Hide"}
                 </button></td>
@@ -7708,6 +7718,33 @@ function App() {
   const [secOpen, setSecOpen] = useState({ job: true, artwork: true, sheet: true, layout: true, duplex: false, book: true, bleed: false, press: false, marks: false , vdp: false });
   const toggleSec = k => setSecOpen(o => ({ ...o, [k]: !o[k] }));
   const [queueOpen, setQueueOpen] = useState(true);
+  // Owner, 2026-12-03, of a queue load: "it's not previewing the imposition
+  // and there is no impose button." Both were there — under an open queue, a
+  // drop zone and the CLEAN card, below the bottom of the wp-admin frame. So a
+  // load folds the queue away, the job card shrinks to what it has to say, and
+  // the frame is brought to the job card with the toolbar and sheets under it.
+  const mainRef = useRef(null);
+  const [focusKey, setFocusKey] = useState(0);
+  const [fetching, setFetching] = useState("");
+  useEffect(() => {
+    if (!focusKey) return;
+    const t = setTimeout(() => {
+      const el = mainRef.current; if (!el) return;
+      const tb = el.querySelector(".imp-toolbar"); if (!tb) return;
+      // only when the result is not already in view: the toolbar, and a good
+      // part of a sheet under it. Otherwise bring the job card to the top — or,
+      // in a short frame, go further (never past the toolbar) so the sheets show.
+      const r = tb.getBoundingClientRect();
+      const st = (el.querySelector(".imp-strip") || tb).getBoundingClientRect();
+      const room = window.innerHeight - 320;
+      if (r.top >= 0 && st.top <= room) return;
+      const byCard = el.getBoundingClientRect().top - 8;             // scroll that puts the job card at the top
+      const bySheet = st.top - room;                                 // scroll that gives the sheets their room
+      const y = Math.max(0, window.scrollY + Math.min(Math.max(byCard, bySheet), r.top - 8));
+      try { window.scrollTo({ top: y, behavior: "smooth" }); } catch (e) { window.scrollTo(0, y); }
+    }, 120);
+    return () => clearTimeout(t);
+  }, [focusKey]);
   const [zoom, setZoom] = useState(null);                  // px per inch; null = fit two sheets
   const [rulers, setRulers] = useState(true);
   const [viewPart, setViewPart] = useState(0);             // perfect bound: which part the viewport shows
@@ -8252,6 +8289,8 @@ function App() {
       if (slot === "back") setBackArt({ bytes, name: f.name, pageCount, threats });
       else {
         setArt({ bytes, name: f.name, pageCount, threats, approval: appr, flatProof });
+        if (CFG) setQueueOpen(false);
+        setFocusKey(k => k + 1);
         const aNote = approvalNote(appr, f.name, activeOrder && activeOrder.order_id);
         if (aNote) setNotice(aNote);
         setDetTrim(det ? { w: det.w, h: det.h } : null);
@@ -8315,6 +8354,7 @@ function App() {
     const fileName = (pick && pick.name) || row.art_file_name || "artwork";
     const offMatch = !!(row.art_file_id && fileId !== row.art_file_id);
     setQueueBusy(key); setError(""); setNotice(""); setUploadState({});
+    setFetching(`Fetching "${fileName}" for order #${row.order_id} from Google Drive…`);
     try {
       if (!fileId) throw new Error(`Order #${row.order_id} has no imposable file in its Drive folder (PDF, JPEG or PNG).`);
       const s = specFromRow(row);
@@ -8364,8 +8404,9 @@ function App() {
         }
       } catch (e2) { /* best-effort */ }
       setNotice(note);
-    } catch (e) { setError(e.message); }
-    finally { setQueueBusy(null); }
+      setQueueOpen(false); setFocusKey(k => k + 1);
+    } catch (e) { setError(`Order #${row.order_id} — "${fileName}" could not be loaded from Google Drive: ${e.message}`); setFocusKey(k => k + 1); }
+    finally { setQueueBusy(null); setFetching(""); }
   };
 
   // The upload goes through admin-ajax as a normal form POST, so PHP's
@@ -8385,6 +8426,7 @@ function App() {
       mark("done");
       setNotice(`Imposed PDF filed to the order #${activeOrder.order_id} Drive folder as ${res.filename} (${(res.bytes.length / 1048576).toFixed(1)} MB).`);
       setRefreshKey(k => k + 1);
+      setQueueOpen(true);
     } catch (e) { mark("failed: " + e.message); setError("Filing to Drive failed: " + e.message + " The file is still here — Download saves it."); }
   };
 
@@ -9477,7 +9519,7 @@ function App() {
         </aside>
 
         {/* ══ RIGHT — job source, viewport tools, sheets ══ */}
-        <div className="imp-main">
+        <div className="imp-main" ref={mainRef}>
           {CFG && CFG.gdrive === false && (
             <div className="imp-card" style={{ marginBottom: 12, borderColor: "var(--bp-red)" }}>
               <div style={{ fontSize: 13, color: "var(--bp-red)" }}>
@@ -9522,9 +9564,12 @@ function App() {
                                 onStatus={setOrderStatus} onHide={setOrderHidden} rowBusy={rowBusy} />
                   </div>
                 )}
-                {activeOrder && (
-                  <div style={{ fontSize: 12, color: "var(--bp-info)", marginTop: 6 }}>
+                {fetching ? (
+                  <div data-fetching style={{ fontSize: 12.5, color: "var(--bp-warn)", marginTop: 6, fontWeight: 600 }}>⏳ {fetching}</div>
+                ) : activeOrder && (
+                  <div data-loaded-order style={{ fontSize: 12, color: "var(--bp-info)", marginTop: 6 }}>
                     Loaded order #{activeOrder.order_id} · {activeOrder.job_name || activeOrder.product} · {activeOrder.art_file_name}
+                    {art && !queueOpen && <span style={{ color: "var(--bp-faint)" }}> — its imposition is below; open the list above for another order</span>}
                   </div>
                 )}
               </div>
@@ -9535,7 +9580,7 @@ function App() {
                   sub={isSaddle ? "multi-page PDF, pages in reading order (cover = page 1) · padded to a multiple of 4 · drop the manifest .txt to autofill"
                      : isBook   ? "multi-page PDF, pages in reading order (cover = page 1) — or the guts file, with the flat cover in the product section · drop the manifest .txt to autofill"
                                 : "print-ready or raw PDF · page 1 = front, page 2 = back · drop the manifest .txt to autofill the spec"}
-                  accept=".pdf,.txt" onFiles={f => onFiles(f, "front")} fileName={art && `${art.name} (${art.pageCount}p)`} />
+                  accept=".pdf,.txt" onFiles={f => onFiles(f, "front")} fileName={art && `${art.name} (${art.pageCount}p)`} compact />
               </div>
               {(backArt || (!isPB && spec.sides === 2 && art && (art.pageCount < 2 || multiMode !== "repeat")) || (isPB && pbPart !== "guts")) && (
                 <div style={{ flex: 1, minWidth: 200 }}>
@@ -9596,20 +9641,16 @@ function App() {
               <div style={{ marginTop: 6, fontSize: 12, color: "var(--magenta)" }}>⚠ Back file active content: {backArt.threats.join(" · ")}</div>
             )}
             {art && (
-              <div style={{ marginTop: 8 }}>
-                <button type="button" className="imp-btn sec" disabled={cleanBusy} onClick={makeCleanCopy}>
+              <div style={{ marginTop: 8, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }} data-clean-row>
+                <button type="button" className="imp-btn sec" style={{ padding: "5px 11px", fontSize: 12 }} disabled={cleanBusy} onClick={makeCleanCopy} title="Keeps every page's artwork 1:1 (any size, any product — works even when imposition refuses) but strips scripts, auto-run actions, attachments, and form fields. Note: form fields/annotations lose their visible appearance too.">
                   {cleanBusy ? "Sanitizing…" : "⬇ CLEAN 1:1 copy (sanitized)"}
                 </button>
                 {CFG && activeOrder && (
-                  <button type="button" className="imp-btn sec" style={{ marginLeft: 8 }} disabled={cleanBusy} onClick={sendCleanToDrive}>
+                  <button type="button" className="imp-btn sec" style={{ padding: "5px 11px", fontSize: 12 }} disabled={cleanBusy} onClick={sendCleanToDrive} title="Keeps every page's artwork 1:1 (any size, any product — works even when imposition refuses) but strips scripts, auto-run actions, attachments, and form fields. Note: form fields/annotations lose their visible appearance too.">
                     🧼 File CLEAN copy to order's Drive folder
                   </button>
                 )}
-                <div style={{ fontSize: 11, color: "var(--bp-faint)", marginTop: 3 }}>
-                  Keeps every page's artwork 1:1 (any size, any product — works even when imposition refuses) but strips
-                  scripts, auto-run actions, attachments, and form fields. Note: form fields/annotations lose their visible
-                  appearance too.
-                </div>
+                <span style={{ fontSize: 11, color: "var(--bp-faint)" }} title="Keeps every page's artwork 1:1 (any size, any product — works even when imposition refuses) but strips scripts, auto-run actions, attachments, and form fields. Note: form fields/annotations lose their visible appearance too.">the artwork 1:1 with scripts, attachments and form fields stripped — works even when imposition refuses</span>
               </div>
             )}
 

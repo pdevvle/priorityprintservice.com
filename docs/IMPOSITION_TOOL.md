@@ -743,6 +743,46 @@ download the imposed PDF. Useful for testing and one-off jobs.
     prints 13×19″", viewport taller than wide. Harness: `cases_port.json`,
     `ui_port.mjs`.
 
+  ### A queue load shows its result; the load button cannot scroll away (1.78)
+
+  Owner, 2026-12-03: "the new imposition layout doesn't seem to retrieve the art
+  properly from google drive … it's not previewing the imposition and there is no
+  impose button … The old layout had a way to just pull in the art and the metadata.
+  I want that back."
+
+  Nothing in the download path was broken (`pps-imposition.php` on the server is the
+  repo's file, byte for byte; a mocked admin-ajax loads and imposes all six product
+  kinds). Two layout faults, both from 1.68 narrowing the main column:
+
+  - **The row button was the last cell of a table wider than the frame.** The queue
+    table needs about 750 px (more with real job names and a file picker); the main
+    column in a laptop-sized wp-admin frame is 540–700. The table sits in a scroller,
+    so "Impose" and "Hide" were behind a sideways scroll. The button is now the
+    **first** cell, pinned to the left edge (`position: sticky`), filled, and says what
+    it does — `⤓ Load art + spec` (`data-row-load`; `↻ Load again` when already
+    imposed). A row that cannot load says why in the same cell (`no spec`,
+    `no artwork`, `Drive error`, `not supported`).
+  - **The result landed below the bottom of the frame.** After a load, the open queue
+    (260 px), the drop zone and the CLEAN card filled the frame; the toolbar
+    (Download / Impose all / Send to Drive) and the sheets were under it. Now a load
+    **folds the queue** (reopened by its own header, and automatically after a
+    successful Send to Drive), the drop zone holding a file is one line
+    (`DropZone compact`), the CLEAN card is one row with its explanation as a tooltip,
+    and the frame scrolls only if the sheets still lack 320 px of room
+    (`focusKey` effect, `window.scrollTo` — the wp-admin page itself is not moved).
+    A manual drop inside wp-admin does the same.
+
+  While the file is coming down the job card says `⏳ Fetching "<file>" for order #N
+  from Google Drive…` (`data-fetching`), and a failure names the order and the file.
+
+  Harness: `ui_queue.mjs` (13 per frame size at 1100×700, 1300×740, 1280×620 and
+  1700×1100: every product kind loads, previews, and has Download + Send to Drive and
+  the sheets on screen without scrolling), `q_width.mjs` (the load button inside the
+  frame at seven widths from 1000 to 1920).
+
+  **Rule: the control that starts the job and the result it produces must both be on
+  screen at a laptop frame — check the layout at 1100 × 700, not only on a wide monitor.**
+
   ### Quality check of 1.73–1.76 (1.77)
 
   Owner: "Do a quality check on your last work. Try and find any issues that would
