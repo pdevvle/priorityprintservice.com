@@ -293,7 +293,7 @@
 </style>
 </head>
 <body>
-<div class="imp-build">BUILD 2026-12-03 18:00 UTC · IMPOSE-V1.78</div>
+<div class="imp-build">BUILD 2026-12-29 04:00 UTC · IMPOSE-V1.79</div>
 <div id="pps-impose-root"></div>
 <script type="text/babel">
 // PRIORITY PRINT SERVICE — Auto-Imposition Tool v1
@@ -1403,18 +1403,15 @@ function pressSafety(doc, what) {
     for (const h of holders) {
       let text, streams;
       try {
-        if (h.page) { const c = h.page.get(N("Contents")); const cv = ctx.lookup(c); streams = cv instanceof PL.PDFArray ? cv.asArray() : [c]; text = streams.map(it => new TextDecoder("latin1").decode(PL.decodePDFRawStream(ctx.lookup(it)).decode())).join("\n"); }
-        else text = new TextDecoder("latin1").decode(PL.decodePDFRawStream(h.st).decode());
+        if (h.page) { const c = h.page.get(N("Contents")); const cv = ctx.lookup(c); streams = cv instanceof PL.PDFArray ? cv.asArray() : [c]; text = streams.map(it => byteText(PL.decodePDFRawStream(ctx.lookup(it)).decode())).join("\n"); }
+        else text = byteText(PL.decodePDFRawStream(h.st).decode());
       } catch (e) { continue; }
       if (!/(^|[\s])0(\.0+)?\s+w(\s|$)/.test(text)) continue;
-      const toks = tokenizeContent(text); const out = []; let pend = []; let n = 0;
-      for (const t of toks) {
-        if (t.k !== "op") { pend.push(t.v); continue; }
-        if (t.v === "w" && pend.length && Number(pend[pend.length - 1]) === 0) { pend[pend.length - 1] = String(HAIRLINE_PT); n++; }
-        out.push(pend.concat(t.v).join(" ")); pend = [];
-      }
+      const toks = tokenizeContent(text), edits = [];
+      toks.forEach((t, i) => { const a = toks[i - 1]; if (t.k === "op" && t.v === "w" && a && a.k === "num" && Number(a.v) === 0) edits.push([a.at, a.at + a.v.length, String(HAIRLINE_PT)]); });
+      const n = edits.length;
       if (!n) continue;
-      const packed = ctx.flateStream(new TextEncoder().encode(out.join("\n")));
+      const packed = ctx.flateStream(textBytes(spliceText(text, edits)));
       if (h.page) h.page.set(N("Contents"), ctx.register(packed));
       else { h.st.contents = packed.contents; h.st.dict.set(N("Filter"), N("FlateDecode")); h.st.dict.delete(N("DecodeParms")); h.st.dict.set(N("Length"), PL.PDFNumber.of(packed.contents.length)); }
       fixed += n;
@@ -1514,7 +1511,7 @@ function maskClipSegments(doc, gRef, smask) {
   if (!(st instanceof PL.PDFStream)) return null;
   const res = asDict(ctx.lookup(st.dict.get(PL.PDFName.of("Resources"))));
   const egs = res ? asDict(ctx.lookup(res.get(PL.PDFName.of("ExtGState")))) : null;
-  let src; try { src = new TextDecoder("latin1").decode(PL.decodePDFRawStream(st).decode()); } catch (e) { return null; }
+  let src; try { src = byteText(PL.decodePDFRawStream(st).decode()); } catch (e) { return null; }
   const mArr = st.dict.get(PL.PDFName.of("Matrix"));
   const M0 = mArr instanceof PL.PDFArray && mArr.size() === 6 ? mArr.asArray().map(n => ctx.lookup(n).asNumber()) : [1, 0, 0, 1, 0, 0];
   const bboxArr = ctx.lookup(st.dict.get(PL.PDFName.of("BBox")));
@@ -1614,22 +1611,17 @@ function flattenVectorMasks(doc, what) {
     if (h.kind === "page") {
       const c = h.node.get(PL.PDFName.of("Contents")); const cv = ctx.lookup(c);
       const items = cv instanceof PL.PDFArray ? cv.asArray() : [c];
-      text = items.map(it => { const st = ctx.lookup(it); try { return new TextDecoder("latin1").decode(PL.decodePDFRawStream(st).decode()); } catch (e) { return null; } });
+      text = items.map(it => { const st = ctx.lookup(it); try { return byteText(PL.decodePDFRawStream(st).decode()); } catch (e) { return null; } });
       if (text.some(t => t === null)) continue; text = text.join("\n");
     } else {
-      try { text = new TextDecoder("latin1").decode(PL.decodePDFRawStream(h.st).decode()); } catch (e) { continue; }
+      try { text = byteText(PL.decodePDFRawStream(h.st).decode()); } catch (e) { continue; }
     }
-    const toks = tokenizeContent(text); const out = []; let pend = []; let hits = 0;
-    for (const t of toks) {
-      if (t.k !== "op") { pend.push(t.v); continue; }
-      if (t.v === "gs" && pend.length && plan.has(String(pend[pend.length - 1]).slice(1))) {
-        const pl = plan.get(String(pend[pend.length - 1]).slice(1));
-        out.push(`/${pl.newName} gs`); out.push(clipText(pl.clip)); hits++; pend = []; continue;
-      }
-      out.push(pend.concat(t.v).join(" ")); pend = [];
-    }
+    const toks = tokenizeContent(text), edits = [];
+    toks.forEach((t, i) => { const a = toks[i - 1]; if (t.k !== "op" || t.v !== "gs" || !a || a.k !== "name" || !plan.has(a.v.slice(1))) return;
+      const pl = plan.get(a.v.slice(1)); edits.push([a.at, t.at + t.v.length, `/${pl.newName} gs\n${clipText(pl.clip)}\n`]); });
+    const hits = edits.length;
     if (!hits) continue;
-    const bytes = new TextEncoder().encode(out.join("\n"));           // latin1-safe: tokens are ASCII or already-escaped strings
+    const bytes = textBytes(spliceText(text, edits));
     const packed = ctx.flateStream(bytes);
     if (h.kind === "page") h.node.set(PL.PDFName.of("Contents"), ctx.register(packed));
     else { h.st.contents = packed.contents; h.st.dict.set(PL.PDFName.of("Filter"), PL.PDFName.of("FlateDecode")); h.st.dict.delete(PL.PDFName.of("DecodeParms")); h.st.dict.set(PL.PDFName.of("Length"), PL.PDFNumber.of(packed.contents.length)); }
@@ -1656,24 +1648,34 @@ function flattenVectorMasks(doc, what) {
 // that paints an image, a shading or an inline image cannot be recoloured by
 // stripping operators — it is left alone and named in the warning.
 const MASK_COLOR_OPS = new Set(["g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN"]);
+// 1.79 (28 Dec 2026): drawing text is bytes. One character per byte, there and back:
+// "latin1" in a browser is Windows-1252, and TextEncoder writes UTF-8, so "é" or a curly quote in a
+// page this rewrote came out as two or three wrong letters.
+function byteText(b) { let s = ""; for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192)); return s; }
+function textBytes(s) { const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); return b; }
+// Change only these pieces ([from, to, new text], in order); every other byte stays as it was.
+function spliceText(src, edits) { let out = "", at = 0; for (const [a, b, t] of edits) { out += src.slice(at, a) + t; at = b; } return out + src.slice(at); }
 function tokenizeContent(src) {
   const out = []; let i = 0; const n = src.length;
   const isWs = c => c === " " || c === "\n" || c === "\r" || c === "\t" || c === "\f" || c === "\0";
   const isDelim = c => "()<>[]{}/%".includes(c);
+  const skipString = () => { let depth = 0; do { const ch = src[i]; if (ch === "\\") { i += 2; continue; } if (ch === "(") depth++; else if (ch === ")") depth--; i++; } while (i < n && depth > 0); };
   while (i < n) {
     const c = src[i];
     if (isWs(c)) { i++; continue; }
     if (c === "%") { while (i < n && src[i] !== "\n" && src[i] !== "\r") i++; continue; }
     const start = i;
-    if (c === "(") { let depth = 0; do { const ch = src[i]; if (ch === "\\") { i += 2; continue; } if (ch === "(") depth++; else if (ch === ")") depth--; i++; } while (i < n && depth > 0); out.push({ k: "str", v: src.slice(start, i) }); continue; }
-    if (c === "<" && src[i + 1] === "<") { let depth = 0; while (i < n) { if (src.startsWith("<<", i)) { depth++; i += 2; } else if (src.startsWith(">>", i)) { depth--; i += 2; if (!depth) break; } else i++; } out.push({ k: "dict", v: src.slice(start, i) }); continue; }
-    if (c === "<") { while (i < n && src[i] !== ">") i++; i++; out.push({ k: "str", v: src.slice(start, i) }); continue; }
-    if (c === "[") { let depth = 0; while (i < n) { const ch = src[i]; if (ch === "(") { let d2 = 0; do { if (src[i] === "\\") { i += 2; continue; } if (src[i] === "(") d2++; else if (src[i] === ")") d2--; i++; } while (i < n && d2 > 0); continue; } if (ch === "[") depth++; else if (ch === "]") depth--; i++; if (!depth) break; } out.push({ k: "arr", v: src.slice(start, i) }); continue; }
-    if (c === "/") { i++; while (i < n && !isWs(src[i]) && !isDelim(src[i])) i++; out.push({ k: "name", v: src.slice(start, i) }); continue; }
-    if (c === "]" || c === ">" || c === ")" || c === "{" || c === "}") { i++; out.push({ k: "op", v: c }); continue; }
+    if (c === "(") { let depth = 0; do { const ch = src[i]; if (ch === "\\") { i += 2; continue; } if (ch === "(") depth++; else if (ch === ")") depth--; i++; } while (i < n && depth > 0); out.push({ k: "str", v: src.slice(start, i), at: start }); continue; }
+    if (c === "<" && src[i + 1] === "<") { let depth = 0; while (i < n) { if (src.startsWith("<<", i)) { depth++; i += 2; } else if (src.startsWith(">>", i)) { depth--; i += 2; if (!depth) break; } else if (src[i] === "(") skipString(); else if (src[i] === "<") { while (i < n && src[i] !== ">") i++; i++; } else i++; } out.push({ k: "dict", v: src.slice(start, i), at: start }); continue; }
+    if (c === "<") { while (i < n && src[i] !== ">") i++; i++; out.push({ k: "str", v: src.slice(start, i), at: start }); continue; }
+    if (c === "[") { let depth = 0; while (i < n) { const ch = src[i]; if (ch === "(") { let d2 = 0; do { if (src[i] === "\\") { i += 2; continue; } if (src[i] === "(") d2++; else if (src[i] === ")") d2--; i++; } while (i < n && d2 > 0); continue; } if (ch === "[") depth++; else if (ch === "]") depth--; i++; if (!depth) break; } out.push({ k: "arr", v: src.slice(start, i), at: start }); continue; }
+    if (c === "/") { i++; while (i < n && !isWs(src[i]) && !isDelim(src[i])) i++; out.push({ k: "name", v: src.slice(start, i), at: start }); continue; }
+    if (c === "]" || c === ">" || c === ")" || c === "{" || c === "}") { i++; out.push({ k: "op", v: c, at: start }); continue; }
     while (i < n && !isWs(src[i]) && !isDelim(src[i])) i++;
     const v = src.slice(start, i);
-    out.push({ k: /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v) ? "num" : "op", v });
+    out.push({ k: /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v) ? "num" : "op", v, at: start });
+    // an inline picture's bytes are not drawing text: one piece, up to its EI
+    if (v === "ID") { const from = ++i, m = /[\s\0]EI(?=[\s\0]|$)/g; m.lastIndex = from; const e = m.exec(src); i = e ? e.index : n; out.push({ k: "data", v: src.slice(from, i), at: from }); }
   }
   return out;
 }
@@ -1683,7 +1685,7 @@ function whitenedForm(doc, formRef, seen, why) {
   if (seen.has(formRef.toString())) return seen.get(formRef.toString());
   const st = ctx.lookup(formRef);
   if (!(st instanceof PL.PDFStream)) throw new Error("mask group is not a stream");
-  const src = new TextDecoder("latin1").decode(PL.decodePDFRawStream(st).decode());
+  const src = byteText(PL.decodePDFRawStream(st).decode());
   const toks = tokenizeContent(src);
   const res = asDict(ctx.lookup(st.dict.get(PL.PDFName.of("Resources"))));
   const xo = res ? asDict(ctx.lookup(res.get(PL.PDFName.of("XObject")))) : null;
@@ -5740,7 +5742,7 @@ async function grayImageObject(ctx, ref) {
   if (kind.kind === "indexed") {
     if (kind.base !== "rgb") return { how: "left", why: "an indexed palette that is not RGB" };
     const lk = ctx.lookup(kind.arr.get(3)); let pal = null;
-    try { pal = lk instanceof PL.PDFStream ? PL.decodePDFRawStream(lk).decode() : lk && typeof lk.asBytes === "function" ? lk.asBytes() : null; } catch (e) { pal = null; }
+    try { pal = lk instanceof PL.PDFStream ? PL.decodePDFRawStream(lk).decode() : lk && typeof lk.asBytes === "function" ? (lk instanceof PL.PDFHexString ? PL.PDFHexString.of(lk.asString().replace(/\s+/g, "")) : lk).asBytes() : null; } catch (e) { pal = null; }
     if (!pal || pal.length < 3) return { how: "left", why: "an unreadable palette" };
     const n = Math.floor(pal.length / 3), g = new Uint8Array(n);
     for (let i = 0; i < n; i++) g[i] = LUMA(pal[3 * i], pal[3 * i + 1], pal[3 * i + 2]);
@@ -5876,7 +5878,7 @@ function rgbScan(doc, pageNos) {
   // A stream this cannot decode is counted, and its page is treated as carrying
   // colour: "none" may only be said of content that was actually read (1.77).
   const textOf = st => {
-    try { return new TextDecoder("latin1").decode(PL.decodePDFRawStream(st).decode()); }
+    try { return byteText(PL.decodePDFRawStream(st).decode()); }
     catch (e) { c.extra.unread++; return null; }
   };
   const pageText = pg => {
@@ -6260,7 +6262,7 @@ function docProducerInfo(doc) {
   return { producer, creator };
 }
 function streamText(st) {
-  try { return new TextDecoder("latin1").decode(PL.decodePDFRawStream(st).decode()); } catch (e) { return ""; }
+  try { return byteText(PL.decodePDFRawStream(st).decode()); } catch (e) { return ""; }
 }
 function pageContentText(page) {
   const ctx = page.doc.context;

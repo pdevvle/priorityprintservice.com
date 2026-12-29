@@ -158,3 +158,21 @@ books may need shingling allowance later.
 3. Requirements on the site: Drive connected in **PPS Calculators → Google
    Drive**, WooCommerce active. The Imposition submenu appears under PPS
    Calculators for admins (`manage_options`).
+
+## Removed from the site (2026-12-28)
+
+The owner retired the website's imposition tool: imposing is done in Printegrate. This repository
+keeps the whole tool as the backup. **Do not deploy it to the site again without the owner's OK.**
+
+- `imposition-tool.html` 1.78, `pps-imposition.php`, `pps-missive-impose.php` and
+  `imposition-vendor/` here were checked against production the day it was removed. The first three
+  were compared with the site's own copies; the libraries are the pinned versions.
+- **1.79 is only here, never deployed.** It carries Printegrate's print fix: a page the tool rewrites
+  (zero-width lines, masks turned into clips, merged jobs) keeps every letter as the customer sent it.
+  Before, accents and curly quotes could print as other characters. Test:
+  `NODE_PATH=$(npm root -g) python -m pytest tests/imposition/test_text_kept.py`.
+- On the site: `imposition-tool.html` and the libraries are deleted, and `pps-missive-impose.php` is
+  the small file in `site-stubs/`. The Missive panel loads that file by name, so it must exist.
+  `pps-imposition.php` stays, because the panel lists an order's Drive files through it.
+- To put it back: copy `imposition-tool.html` and `pps-missive-impose.php` to the plugin folder. The
+  libraries download themselves on first use.
